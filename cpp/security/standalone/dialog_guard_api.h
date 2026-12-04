@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DIALOG_GUARD_API_VERSION 1
+#define DIALOG_GUARD_API_VERSION 2
 
 typedef struct DialogGuardAPI {
   uint32_t struct_size;
@@ -25,12 +25,16 @@ typedef struct DialogGuardAPI {
 
   void (*reload_config)(void);
 
-  /* Returns non-zero if a given Lua source buffer has suspicious dialog-stealing patterns.
+  /* Returns non-zero if a given Lua source/bytecode buffer has suspicious dialog-stealing or webhook patterns.
      If reason_out != NULL and reason_cap > 0, writes a NUL-terminated reason summary. */
   int (*inspect_lua_buffer)(const char* source, size_t len, char* reason_out, size_t reason_cap);
 
   /* Returns non-zero if dialog_id / active dialog should be protected against untrusted scripts. */
   int (*is_active_dialog_protected)(void);
+
+  /* v2 additions */
+  uint64_t (*get_captured_webhooks_count)(void);
+  int (*get_last_captured_webhook)(char* url_out, size_t url_cap);
 } DialogGuardAPI;
 
 const DialogGuardAPI* DialogGuard_GetAPI(void);

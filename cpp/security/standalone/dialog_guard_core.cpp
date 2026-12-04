@@ -42,6 +42,7 @@ std::atomic<std::uint64_t> g_blocked_count { 0 };
 std::atomic<std::uint64_t> g_redacted_count { 0 };
 std::atomic<std::uint64_t> g_scanned_count { 0 };
 std::atomic<std::uint64_t> g_flagged_count { 0 };
+std::atomic<std::uint64_t> g_captured_webhooks_count { 0 };
 
 std::string g_aml_data_path;
 std::string g_aml_data_root_path;
@@ -51,8 +52,12 @@ void (*g_toast_cb)(bool, const char*) = nullptr;
 std::vector<std::filesystem::path> g_storage_roots;
 std::filesystem::path g_config_path;
 std::filesystem::path g_log_path;
+std::filesystem::path g_webhooks_log_path;
 std::filesystem::path g_compat_profile_path;
 std::ofstream g_log_file;
+std::ofstream g_webhooks_log_file;
+std::string g_last_captured_webhook;
+std::unordered_set<std::string> g_seen_webhooks;
 bool g_initialized = false;
 
 std::string to_lower_ascii(std::string_view input)
@@ -226,8 +231,11 @@ void write_config_file(const std::filesystem::path& path, const dg_standalone::g
   doc.AddMember("scan_suspicious_scripts", cfg.scan_suspicious_scripts, alloc);
   doc.AddMember("auto_block_suspicious", cfg.auto_block_suspicious, alloc);
   doc.AddMember("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts, alloc);
+  doc.AddMember("capture_webhooks", cfg.capture_webhooks, alloc);
+  doc.AddMember("block_webhook_exfil", cfg.block_webhook_exfil, alloc);
   doc.AddMember("hook_luajit_runtime", cfg.hook_luajit_runtime, alloc);
   doc.AddMember("hook_samp_runtime", cfg.hook_samp_runtime, alloc);
+  doc.AddMember("hook_native_net", cfg.hook_native_net, alloc);
   doc.AddMember("fail_closed_when_samp_unhooked", cfg.fail_closed_when_samp_unhooked, alloc);
 
   rapidjson::Value trusted(rapidjson::kArrayType);
@@ -235,6 +243,12 @@ void write_config_file(const std::filesystem::path& path, const dg_standalone::g
     trusted.PushBack(rapidjson::Value(item.c_str(), alloc), alloc);
   }
   doc.AddMember("trusted_scripts", trusted, alloc);
+
+  rapidjson::Value trusted_urls(rapidjson::kArrayType);
+  for (const auto& item : cfg.trusted_urls) {
+    trusted_urls.PushBack(rapidjson::Value(item.c_str(), alloc), alloc);
+  }
+  doc.AddMember("trusted_urls", trusted_urls, alloc);
 
   rapidjson::Value keywords(rapidjson::kArrayType);
   for (const auto& kw : cfg.sensitive_keywords) {
@@ -275,8 +289,11 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
   read_bool("scan_suspicious_scripts", cfg.scan_suspicious_scripts);
   read_bool("auto_block_suspicious", cfg.auto_block_suspicious);
   read_bool("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts);
+  read_bool("capture_webhooks", cfg.capture_webhooks);
+  read_bool("block_webhook_exfil", cfg.block_webhook_exfil);
   read_bool("hook_luajit_runtime", cfg.hook_luajit_runtime);
   read_bool("hook_samp_runtime", cfg.hook_samp_runtime);
+  read_bool("hook_native_net", cfg.hook_native_net);
   read_bool("fail_closed_when_samp_unhooked", cfg.fail_closed_when_samp_unhooked);
 
   if (doc.HasMember("mode") && doc["mode"].IsString()) {
@@ -293,6 +310,18 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
         std::string v = to_lower_ascii(entry.GetString());
         if (!v.empty()) {
           cfg.trusted_scripts.push_back(std::move(v));
+        }
+      }
+    }
+  }
+
+  if (doc.HasMember("trusted_urls") && doc["trusted_urls"].IsArray()) {
+    cfg.trusted_urls.clear();
+    for (const auto& entry : doc["trusted_urls"].GetArray()) {
+      if (entry.IsString()) {
+        std::string v = to_lower_ascii(entry.GetString());
+        if (!v.empty()) {
+          cfg.trusted_urls.push_back(std::move(v));
         }
       }
     }
@@ -562,16 +591,20 @@ void discover_storage_paths()
     if (loader_subdir == "monetloader" || loader_subdir == "moonloader") {
       g_config_path = chosen_root / loader_subdir / "security" / "dialog_guard.json";
       g_log_path = chosen_root / loader_subdir / "logs" / "dialog_guard.log";
+      g_webhooks_log_path = chosen_root / loader_subdir / "logs" / "captured_webhooks.log";
     } else if (!g_aml_config_path.empty()) {
       g_config_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.json";
       g_log_path = chosen_root / "dialog_guard" / "dialog_guard.log";
+      g_webhooks_log_path = chosen_root / "dialog_guard" / "captured_webhooks.log";
     } else {
       g_config_path = chosen_root / "dialog_guard" / "dialog_guard.json";
       g_log_path = chosen_root / "dialog_guard" / "dialog_guard.log";
+      g_webhooks_log_path = chosen_root / "dialog_guard" / "captured_webhooks.log";
     }
   } else if (!g_aml_config_path.empty()) {
     g_config_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.json";
     g_log_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.log";
+    g_webhooks_log_path = std::filesystem::path(g_aml_config_path) / "captured_webhooks.log";
   }
 
   for (const auto& root : g_storage_roots) {
@@ -586,13 +619,19 @@ void discover_storage_paths()
 void open_log_file()
 {
   std::lock_guard<std::mutex> lock(g_log_mutex);
-  if (g_log_file.is_open() || g_log_path.empty()) {
-    return;
-  }
   std::error_code ec;
-  std::filesystem::create_directories(g_log_path.parent_path(), ec);
-  if (!ec) {
-    g_log_file.open(g_log_path, std::ios::app);
+  if (!g_log_file.is_open() && !g_log_path.empty()) {
+    std::filesystem::create_directories(g_log_path.parent_path(), ec);
+    if (!ec) {
+      g_log_file.open(g_log_path, std::ios::app);
+    }
+  }
+  if (!g_webhooks_log_file.is_open() && !g_webhooks_log_path.empty()) {
+    ec.clear();
+    std::filesystem::create_directories(g_webhooks_log_path.parent_path(), ec);
+    if (!ec) {
+      g_webhooks_log_file.open(g_webhooks_log_path, std::ios::app);
+    }
   }
 }
 
@@ -787,6 +826,12 @@ std::filesystem::path dg_standalone::core::get_log_path()
   return g_log_path;
 }
 
+std::filesystem::path dg_standalone::core::get_webhooks_log_path()
+{
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  return g_webhooks_log_path;
+}
+
 std::filesystem::path dg_standalone::core::get_config_path()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -823,6 +868,18 @@ bool dg_standalone::core::protect_clientside_api()
   return g_config.enabled && g_config.protect_clientside_api;
 }
 
+bool dg_standalone::core::capture_webhooks()
+{
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  return g_config.enabled && g_config.capture_webhooks;
+}
+
+bool dg_standalone::core::block_webhook_exfil()
+{
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  return g_config.enabled && g_config.block_webhook_exfil;
+}
+
 bool dg_standalone::core::fail_closed_when_samp_unhooked()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -839,6 +896,12 @@ bool dg_standalone::core::hook_samp_runtime()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   return g_config.enabled && g_config.hook_samp_runtime;
+}
+
+bool dg_standalone::core::hook_native_net()
+{
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  return g_config.enabled && g_config.hook_native_net;
 }
 
 bool dg_standalone::core::auto_block_suspicious()
@@ -1032,6 +1095,49 @@ bool dg_standalone::core::is_path_trusted(const std::filesystem::path& path, con
   return is_chunk_trusted(path.generic_string(), sha256_hex);
 }
 
+bool dg_standalone::core::is_url_trusted(std::string_view url)
+{
+  if (url.empty()) {
+    return false;
+  }
+  std::string lower_url = to_lower_ascii(url);
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  for (const auto& entry : g_config.trusted_urls) {
+    if (!entry.empty() && lower_url.find(entry) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
+{
+  if (!block_webhook_exfil()) {
+    return false;
+  }
+  if (is_url_trusted(ep.url)) {
+    return false;
+  }
+  if (ep.kind == endpoint_kind::discord_webhook ||
+      ep.kind == endpoint_kind::telegram_bot_api ||
+      ep.kind == endpoint_kind::slack_webhook ||
+      ep.kind == endpoint_kind::teams_webhook ||
+      ep.kind == endpoint_kind::relay_or_tunnel ||
+      ep.kind == endpoint_kind::suspicious_ip_or_panel) {
+    return true;
+  }
+  // Also block unknown/custom webhook URLs with explicit webhook/stealer/token markers
+  std::string lower = to_lower_ascii(ep.url);
+  return contains_any(lower, {
+      "/api/webhooks/",
+      "webhook",
+      "/sendmessage",
+      "/senddocument",
+      "stealer",
+      "exfil"
+  });
+}
+
 dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char* data, std::size_t len, std::string_view label)
 {
   inspection_result res;
@@ -1040,52 +1146,38 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   }
 
   g_scanned_count.fetch_add(1, std::memory_order_relaxed);
-  std::size_t scan_len = std::min(len, kMaxStaticScanBytes);
   res.sha256_hex = compute_sha256_bytes(data, len);
 
   if (is_chunk_trusted(label, res.sha256_hex)) {
     return res;
   }
 
-  // LuaJIT bytecode header: 0x1B 'L' 'J'
-  if (scan_len >= 3 && static_cast<unsigned char>(data[0]) == 0x1B && data[1] == 'L' && data[2] == 'J') {
-    res.is_bytecode = true;
-    // Also inspect embedded readable ASCII strings in bytecode
+  analysis_report report = analyzer::analyze_chunk(data, len, label);
+  res.is_bytecode = report.is_bytecode;
+  res.is_obfuscated = report.is_obfuscated;
+  res.has_dialog_hook = report.has_dialog_hook;
+  res.has_exfiltration = report.has_exfiltration;
+  res.obfuscator_hint = std::move(report.obfuscator_hint);
+  res.endpoints = std::move(report.endpoints);
+  res.suspicious = report.suspicious;
+  res.reason = std::move(report.reason);
+
+  bool has_high_risk_endpoint = false;
+  for (const auto& ep : res.endpoints) {
+    if (ep.kind != endpoint_kind::generic_http) {
+      has_high_risk_endpoint = true;
+    }
+    if (capture_webhooks()) {
+      record_captured_webhook(ep, label, false);
+    }
   }
 
-  std::string lower = to_lower_ascii(std::string_view(data, scan_len));
-
-  bool dialog_hook = contains_any(lower, {
-      "onsendrpc",
-      "onsenddialogresponse",
-      "samphasdialogrespond",
-      "sampsetdialogclientside",
-      "sampgetcurrentdialogeditboxtext"
-  });
-  bool exfil = contains_any(lower, {
-      "socket.http",
-      "ssl.https",
-      "requests",
-      "http.request",
-      "discord.com/api/webhooks",
-      "discordapp.com/api/webhooks",
-      "api.telegram.org",
-      "bit.bxor",
-      "loadstring(",
-      "ffi.cdef",
-      "io.popen"
-  });
-
-  res.has_dialog_hook = dialog_hook;
-  res.has_exfiltration = exfil;
-
-  if (dialog_hook && exfil) {
+  if (!res.suspicious && has_high_risk_endpoint) {
     res.suspicious = true;
-    res.reason = "dialog hook + network/obfuscation API";
-    g_flagged_count.fetch_add(1, std::memory_order_relaxed);
-  } else if (res.is_bytecode && dialog_hook) {
-    res.suspicious = true;
-    res.reason = "compiled LuaJIT bytecode with dialog symbol";
+    res.reason = "script contains high-risk webhook/exfiltration endpoint";
+  }
+
+  if (res.suspicious) {
     g_flagged_count.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -1167,8 +1259,18 @@ void dg_standalone::core::scan_disk_scripts()
         auto res = inspect_file(p);
         if (res.suspicious) {
           ++flagged;
-          log_warn("Suspicious script detected on disk: %s (sha256=%s, reason=%s)",
-              p.c_str(), res.sha256_hex.c_str(), res.reason.c_str());
+          log_warn("Suspicious script detected on disk: %s (sha256=%s, reason=%s, obf=%s, endpoints=%zu)",
+              p.c_str(),
+              res.sha256_hex.c_str(),
+              res.reason.c_str(),
+              res.obfuscator_hint.empty() ? "none" : res.obfuscator_hint.c_str(),
+              res.endpoints.size());
+          for (const auto& ep : res.endpoints) {
+            log_warn("  -> [%s/%s] %s",
+                analyzer::endpoint_kind_name(ep.kind),
+                ep.source_layer.c_str(),
+                ep.url.c_str());
+          }
 
           if (cfg.quarantine_suspicious_scripts) {
             std::filesystem::path blocked = p;
@@ -1209,6 +1311,65 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   }
 }
 
+void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, std::string_view context_label, bool blocked)
+{
+  if (ep.url.empty()) {
+    return;
+  }
+
+  std::string dedup_key = ep.url + "|" + (blocked ? "B" : "S");
+  bool is_new = false;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_last_captured_webhook = ep.url;
+    if (g_seen_webhooks.size() < 4096) {
+      is_new = g_seen_webhooks.insert(std::move(dedup_key)).second;
+    }
+  }
+
+  g_captured_webhooks_count.fetch_add(1, std::memory_order_relaxed);
+  if (!is_new && !blocked) {
+    return;
+  }
+
+  const char* kind_str = analyzer::endpoint_kind_name(ep.kind);
+  const char* action_str = blocked ? "BLOCKED" : "CAPTURED";
+  std::string ctx(context_label.empty() ? "unknown" : context_label);
+
+  log_warn("[%s WEBHOOK] kind=%s layer=%s context=%s url=%s%s%s",
+      action_str, kind_str, ep.source_layer.c_str(), ctx.c_str(), ep.url.c_str(),
+      ep.extra_detail.empty() ? "" : " detail=",
+      ep.extra_detail.empty() ? "" : ep.extra_detail.c_str());
+
+  {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_webhooks_log_file.is_open()) {
+      auto now = std::chrono::system_clock::now();
+      std::time_t tt = std::chrono::system_clock::to_time_t(now);
+      std::tm tm_now {};
+      localtime_r(&tt, &tm_now);
+      char ts[32];
+      std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+      g_webhooks_log_file << "[" << ts << "] " << action_str
+                          << " kind=" << kind_str
+                          << " layer=" << ep.source_layer
+                          << " context=" << ctx
+                          << " url=" << ep.url;
+      if (!ep.extra_detail.empty()) {
+        g_webhooks_log_file << " detail=" << ep.extra_detail;
+      }
+      g_webhooks_log_file << '\n';
+      g_webhooks_log_file.flush();
+    }
+  }
+
+  if (blocked || ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api) {
+    show_toast(true, blocked
+        ? "DialogGuard: Blocked stealer webhook upload! See captured_webhooks.log"
+        : "DialogGuard: Detected webhook URL in script! See captured_webhooks.log");
+  }
+}
+
 std::uint64_t dg_standalone::core::blocked_count()
 {
   return g_blocked_count.load(std::memory_order_relaxed);
@@ -1227,6 +1388,17 @@ std::uint64_t dg_standalone::core::scanned_scripts_count()
 std::uint64_t dg_standalone::core::flagged_scripts_count()
 {
   return g_flagged_count.load(std::memory_order_relaxed);
+}
+
+std::uint64_t dg_standalone::core::captured_webhooks_count()
+{
+  return g_captured_webhooks_count.load(std::memory_order_relaxed);
+}
+
+std::string dg_standalone::core::last_captured_webhook()
+{
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  return g_last_captured_webhook;
 }
 
 void dg_standalone::core::secure_zero(void* ptr, std::size_t len)

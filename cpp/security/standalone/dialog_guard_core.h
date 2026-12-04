@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dialog_guard_analyzer.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -37,10 +39,13 @@ struct dialog_state {
 struct inspection_result {
   bool suspicious { false };
   bool is_bytecode { false };
+  bool is_obfuscated { false };
   bool has_dialog_hook { false };
   bool has_exfiltration { false };
+  std::string obfuscator_hint {};
   std::string reason {};
   std::string sha256_hex {};
+  std::vector<extracted_endpoint> endpoints {};
 };
 
 struct guard_config {
@@ -53,10 +58,14 @@ struct guard_config {
   bool scan_suspicious_scripts { true };
   bool auto_block_suspicious { false };
   bool quarantine_suspicious_scripts { false };
+  bool capture_webhooks { true };
+  bool block_webhook_exfil { true };
   bool hook_luajit_runtime { true };
   bool hook_samp_runtime { true };
+  bool hook_native_net { true };
   bool fail_closed_when_samp_unhooked { true };
   std::vector<std::string> trusted_scripts {};
+  std::vector<std::string> trusted_urls {};
   std::vector<std::string> sensitive_keywords {};
   std::unordered_set<std::int32_t> protected_dialog_ids {};
 };
@@ -77,6 +86,7 @@ void show_toast(bool long_duration, const char* msg);
 const std::vector<std::filesystem::path>& get_storage_roots();
 std::filesystem::path get_compat_profile_path();
 std::filesystem::path get_log_path();
+std::filesystem::path get_webhooks_log_path();
 std::filesystem::path get_config_path();
 
 guard_config get_config_snapshot();
@@ -84,9 +94,12 @@ bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
 bool protect_clientside_api();
+bool capture_webhooks();
+bool block_webhook_exfil();
 bool fail_closed_when_samp_unhooked();
 bool hook_luajit_runtime();
 bool hook_samp_runtime();
+bool hook_native_net();
 bool auto_block_suspicious();
 
 void set_samp_tracker_active(bool active);
@@ -105,6 +118,8 @@ std::string compute_sha256_file(const std::filesystem::path& path);
 
 bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
+bool is_url_trusted(std::string_view url);
+bool should_block_endpoint(const extracted_endpoint& ep);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
 inspection_result inspect_file(const std::filesystem::path& path);
@@ -112,10 +127,13 @@ inspection_result inspect_file(const std::filesystem::path& path);
 void scan_disk_scripts();
 
 void record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only);
+void record_captured_webhook(const extracted_endpoint& ep, std::string_view context_label, bool blocked);
 std::uint64_t blocked_count();
 std::uint64_t redacted_count();
 std::uint64_t scanned_scripts_count();
 std::uint64_t flagged_scripts_count();
+std::uint64_t captured_webhooks_count();
+std::string last_captured_webhook();
 
 void secure_zero(void* ptr, std::size_t len);
 

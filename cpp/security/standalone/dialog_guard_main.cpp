@@ -146,6 +146,27 @@ int api_is_active_dialog_protected()
   return dg_standalone::core::should_protect_active_dialog() ? 1 : 0;
 }
 
+uint64_t api_get_captured_webhooks_count()
+{
+  return dg_standalone::core::captured_webhooks_count();
+}
+
+int api_get_last_captured_webhook(char* url_out, size_t url_cap)
+{
+  std::string url = dg_standalone::core::last_captured_webhook();
+  if (url.empty()) {
+    if (url_out && url_cap > 0) {
+      url_out[0] = '\0';
+    }
+    return 0;
+  }
+  if (url_out && url_cap > 0) {
+    std::strncpy(url_out, url.c_str(), url_cap - 1);
+    url_out[url_cap - 1] = '\0';
+  }
+  return 1;
+}
+
 const DialogGuardAPI g_api {
   sizeof(DialogGuardAPI),
   DIALOG_GUARD_API_VERSION,
@@ -159,7 +180,9 @@ const DialogGuardAPI g_api {
   api_get_flagged_scripts_count,
   api_reload_config,
   api_inspect_lua_buffer,
-  api_is_active_dialog_protected
+  api_is_active_dialog_protected,
+  api_get_captured_webhooks_count,
+  api_get_last_captured_webhook
 };
 
 } // namespace
