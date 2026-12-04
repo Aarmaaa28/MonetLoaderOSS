@@ -92,3 +92,26 @@ target_compile_definitions(${PROJECT_NAME} PRIVATE "PROJECT_VERSION_INDEX=${VERS
 set(CPACK_PROJECT_NAME ${PROJECT_NAME})
 set(CPACK_PROJECT_VERSION ${PROJECT_VERSION})
 include(CPack)
+
+# ------ Standalone Universal DialogGuard (libdialogguard.so) ------
+add_library(dialogguard SHARED
+    cpp/security/standalone/dialog_guard_core.cpp
+    cpp/security/standalone/dialog_guard_hooks.cpp
+    cpp/security/standalone/dialog_guard_main.cpp
+    cpp/hook/backend32/inlineHook.c
+    cpp/hook/backend32/relocate.c
+    cpp/hook/backend64/And64InlineHook.cpp
+    cpp/hook/monethook.cpp
+    lib/raknet/BitStream.cpp
+    lib/raknet/DS_HuffmanEncodingTree.cpp
+    lib/raknet/StringCompressor.cpp
+)
+target_include_directories(dialogguard PRIVATE
+    ${PROJECT_SOURCE_DIR}/cpp
+    ${PROJECT_SOURCE_DIR}/lib
+    ${PROJECT_SOURCE_DIR}/lib/lua
+)
+target_link_libraries(dialogguard PRIVATE crypto log dl)
+target_compile_definitions(dialogguard PRIVATE
+    "DIALOG_GUARD_STANDALONE=1"
+    "PROJECT_VERSION=\"1.0.0\"")

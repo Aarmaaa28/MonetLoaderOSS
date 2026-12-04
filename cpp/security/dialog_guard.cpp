@@ -644,3 +644,9 @@ std::uint64_t security::dialog_guard::redacted_count()
 {
   return g_redacted_count;
 }
+
+extern "C" __attribute__((visibility("default"))) int monetloader_dialog_guard_version()
+{
+  return 1;
+}
+
