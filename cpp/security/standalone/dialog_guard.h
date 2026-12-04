@@ -55,19 +55,20 @@ struct guard_config {
   bool enabled { true };
   protection_mode mode { protection_mode::all_server };
   guard_action action { guard_action::block };
-  bool protect_clientside_api { true };
+  bool protect_dialog_apis { true };
+  bool notify_in_chat { true };
   bool notify_toast { true };
-  bool log_blocked_events { true };
-  bool scan_suspicious_scripts { true };
-  bool auto_block_suspicious { false };
-  bool auto_unload_suspicious { true };
+  bool log_events { true };
+  bool scan_on_startup { true };
+  bool block_suspicious_scripts { false };
+  bool unload_suspicious_scripts { true };
   bool quarantine_suspicious_scripts { false };
   bool capture_webhooks { true };
-  bool block_webhook_exfil { true };
-  bool hook_luajit_runtime { true };
-  bool hook_samp_runtime { true };
-  bool hook_native_net { true };
-  bool fail_closed_when_samp_unhooked { true };
+  bool block_webhooks { true };
+  bool hook_luajit { true };
+  bool hook_samp { true };
+  bool hook_native_network { true };
+  bool protect_before_samp_hook { true };
   std::vector<std::string> trusted_scripts {};
   std::vector<std::string> trusted_urls {};
   std::vector<std::string> sensitive_keywords {};
@@ -86,21 +87,25 @@ void log_info(const char* fmt, ...);
 void log_warn(const char* fmt, ...);
 void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
+void queue_samp_message(std::uint32_t color_rgb, std::string_view msg);
+bool pop_samp_message(std::uint32_t& color_rgb_out, std::string& msg_out);
+bool has_pending_samp_messages();
 
 std::filesystem::path get_compat_profile_path();
 
 bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
-bool protect_clientside_api();
+bool protect_dialog_apis();
+bool notify_in_chat();
 bool capture_webhooks();
-bool block_webhook_exfil();
-bool fail_closed_when_samp_unhooked();
-bool hook_luajit_runtime();
-bool hook_samp_runtime();
-bool hook_native_net();
-bool auto_block_suspicious();
-bool auto_unload_suspicious();
+bool block_webhooks();
+bool protect_before_samp_hook();
+bool hook_luajit();
+bool hook_samp();
+bool hook_native_network();
+bool block_suspicious_scripts();
+bool unload_suspicious_scripts();
 
 void set_samp_tracker_active(bool active);
 
@@ -117,6 +122,8 @@ bool is_path_trusted(const std::filesystem::path& path, const std::string& sha25
 bool is_url_trusted(std::string_view url);
 
 const char* endpoint_kind_name(endpoint_kind k);
+const char* endpoint_display_name(endpoint_kind k);
+std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
 std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
@@ -140,6 +147,7 @@ namespace hooks {
 
 void start_watcher();
 void stop_watcher();
+void sendSampMessage(std::string_view msg, std::uint32_t color_rgb = 0xFFAA00u);
 
 } // namespace hooks
 } // namespace dg_standalone

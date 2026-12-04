@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define DIALOG_GUARD_API_VERSION 2
+#define DIALOG_GUARD_API_VERSION 3
 
 typedef struct DialogGuardAPI {
   uint32_t struct_size;
@@ -35,6 +35,9 @@ typedef struct DialogGuardAPI {
   /* v2 additions */
   uint64_t (*get_captured_webhooks_count)(void);
   int (*get_last_captured_webhook)(char* url_out, size_t url_cap);
+
+  /* v3 additions */
+  int (*send_samp_message)(uint32_t color_rgb, const char* msg);
 } DialogGuardAPI;
 
 const DialogGuardAPI* DialogGuard_GetAPI(void);

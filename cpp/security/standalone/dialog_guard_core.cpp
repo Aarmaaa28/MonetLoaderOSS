@@ -16,10 +16,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <openssl/sha.h>
 #include <system_error>
+#include <unordered_map>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -34,6 +36,15 @@ constexpr std::size_t kMaxStaticScanBytes = 1024 * 1024;
 
 std::mutex g_state_mutex;
 std::mutex g_log_mutex;
+std::mutex g_chat_mutex;
+
+struct pending_chat_msg {
+  std::uint32_t color_rgb { 0xFFAA00u };
+  std::string text {};
+};
+std::deque<pending_chat_msg> g_pending_chat_msgs;
+std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_recent_chat_msgs;
+std::atomic<bool> g_has_pending_chat { false };
 
 dg_standalone::guard_config g_config {};
 struct {
@@ -114,10 +125,13 @@ bool is_high_signal(std::string_view lower)
 std::vector<std::string> default_keywords()
 {
   return {
-    "password", "pass", "passwd", "pwd", "sandi", "kata sandi", "pin",
-    "kode", "code", "otp", "secret", "rahasia", "token", "auth", "login",
-    "register", "daftar", "verifikasi", "verify", "2fa", "bank", "rekening",
-    "email", "gmail", "parol", "vhod", "parol'"
+    "password", "pass", "passwd", "pwd", "pw",
+    "sandi", "kata sandi", "pin", "kode", "code", "otp",
+    "secret", "rahasia", "token", "auth", "login", "masuk",
+    "register", "daftar", "akun", "account",
+    "verifikasi", "verification", "verify", "2fa",
+    "key", "kunci", "bank", "rekening",
+    "email", "e-mail", "gmail", "parol", "vhod", "parol'"
   };
 }
 
@@ -166,21 +180,22 @@ void write_config_file(const std::filesystem::path& path, const dg_standalone::g
   auto& alloc = doc.GetAllocator();
 
   doc.AddMember("enabled", cfg.enabled, alloc);
-  doc.AddMember("mode", rapidjson::Value(mode_to_str(cfg.mode), alloc), alloc);
+  doc.AddMember("protection_mode", rapidjson::Value(mode_to_str(cfg.mode), alloc), alloc);
   doc.AddMember("action", rapidjson::Value(action_to_str(cfg.action), alloc), alloc);
-  doc.AddMember("protect_clientside_api", cfg.protect_clientside_api, alloc);
+  doc.AddMember("protect_dialog_apis", cfg.protect_dialog_apis, alloc);
+  doc.AddMember("notify_in_chat", cfg.notify_in_chat, alloc);
   doc.AddMember("notify_toast", cfg.notify_toast, alloc);
-  doc.AddMember("log_blocked_events", cfg.log_blocked_events, alloc);
-  doc.AddMember("scan_suspicious_scripts", cfg.scan_suspicious_scripts, alloc);
-  doc.AddMember("auto_block_suspicious", cfg.auto_block_suspicious, alloc);
-  doc.AddMember("auto_unload_suspicious", cfg.auto_unload_suspicious, alloc);
+  doc.AddMember("log_events", cfg.log_events, alloc);
+  doc.AddMember("scan_on_startup", cfg.scan_on_startup, alloc);
+  doc.AddMember("block_suspicious_scripts", cfg.block_suspicious_scripts, alloc);
+  doc.AddMember("unload_suspicious_scripts", cfg.unload_suspicious_scripts, alloc);
   doc.AddMember("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts, alloc);
   doc.AddMember("capture_webhooks", cfg.capture_webhooks, alloc);
-  doc.AddMember("block_webhook_exfil", cfg.block_webhook_exfil, alloc);
-  doc.AddMember("hook_luajit_runtime", cfg.hook_luajit_runtime, alloc);
-  doc.AddMember("hook_samp_runtime", cfg.hook_samp_runtime, alloc);
-  doc.AddMember("hook_native_net", cfg.hook_native_net, alloc);
-  doc.AddMember("fail_closed_when_samp_unhooked", cfg.fail_closed_when_samp_unhooked, alloc);
+  doc.AddMember("block_webhooks", cfg.block_webhooks, alloc);
+  doc.AddMember("hook_luajit", cfg.hook_luajit, alloc);
+  doc.AddMember("hook_samp", cfg.hook_samp, alloc);
+  doc.AddMember("hook_native_network", cfg.hook_native_network, alloc);
+  doc.AddMember("protect_before_samp_hook", cfg.protect_before_samp_hook, alloc);
 
   auto add_str_array = [&](const char* key, const std::vector<std::string>& items) {
     rapidjson::Value arr(rapidjson::kArrayType);
@@ -214,6 +229,10 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
   auto read_bool = [&](const char* key, bool& dst) {
     if (doc.HasMember(key) && doc[key].IsBool()) dst = doc[key].GetBool();
   };
+  auto read_bool_alias = [&](const char* primary, const char* legacy, bool& dst) {
+    read_bool(legacy, dst);
+    read_bool(primary, dst);
+  };
   auto read_str_array = [&](const char* key, std::vector<std::string>& dst) {
     if (doc.HasMember(key) && doc[key].IsArray()) {
       dst.clear();
@@ -227,21 +246,23 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
   };
 
   read_bool("enabled", cfg.enabled);
-  read_bool("protect_clientside_api", cfg.protect_clientside_api);
+  read_bool_alias("protect_dialog_apis", "protect_clientside_api", cfg.protect_dialog_apis);
+  read_bool_alias("notify_in_chat", "notify_chat", cfg.notify_in_chat);
   read_bool("notify_toast", cfg.notify_toast);
-  read_bool("log_blocked_events", cfg.log_blocked_events);
-  read_bool("scan_suspicious_scripts", cfg.scan_suspicious_scripts);
-  read_bool("auto_block_suspicious", cfg.auto_block_suspicious);
-  read_bool("auto_unload_suspicious", cfg.auto_unload_suspicious);
+  read_bool_alias("log_events", "log_blocked_events", cfg.log_events);
+  read_bool_alias("scan_on_startup", "scan_suspicious_scripts", cfg.scan_on_startup);
+  read_bool_alias("block_suspicious_scripts", "auto_block_suspicious", cfg.block_suspicious_scripts);
+  read_bool_alias("unload_suspicious_scripts", "auto_unload_suspicious", cfg.unload_suspicious_scripts);
   read_bool("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts);
   read_bool("capture_webhooks", cfg.capture_webhooks);
-  read_bool("block_webhook_exfil", cfg.block_webhook_exfil);
-  read_bool("hook_luajit_runtime", cfg.hook_luajit_runtime);
-  read_bool("hook_samp_runtime", cfg.hook_samp_runtime);
-  read_bool("hook_native_net", cfg.hook_native_net);
-  read_bool("fail_closed_when_samp_unhooked", cfg.fail_closed_when_samp_unhooked);
+  read_bool_alias("block_webhooks", "block_webhook_exfil", cfg.block_webhooks);
+  read_bool_alias("hook_luajit", "hook_luajit_runtime", cfg.hook_luajit);
+  read_bool_alias("hook_samp", "hook_samp_runtime", cfg.hook_samp);
+  read_bool_alias("hook_native_network", "hook_native_net", cfg.hook_native_network);
+  read_bool_alias("protect_before_samp_hook", "fail_closed_when_samp_unhooked", cfg.protect_before_samp_hook);
 
   if (doc.HasMember("mode") && doc["mode"].IsString()) cfg.mode = parse_mode(doc["mode"].GetString());
+  if (doc.HasMember("protection_mode") && doc["protection_mode"].IsString()) cfg.mode = parse_mode(doc["protection_mode"].GetString());
   if (doc.HasMember("action") && doc["action"].IsString()) cfg.action = parse_action(doc["action"].GetString());
 
   read_str_array("trusted_scripts", cfg.trusted_scripts);
@@ -317,11 +338,11 @@ void discover_storage_paths()
     g_config_path = (!loader_subdir.empty()) ? (base / "security" / "dialog_guard.json")
         : (!g_aml_config_path.empty() ? (std::filesystem::path(g_aml_config_path) / "dialog_guard.json") : (base / "dialog_guard.json"));
     g_log_path = (!loader_subdir.empty()) ? (base / "logs" / "dialog_guard.log") : (base / "dialog_guard.log");
-    g_webhooks_log_path = (!loader_subdir.empty()) ? (base / "logs" / "captured_webhooks.log") : (base / "captured_webhooks.log");
+    g_webhooks_log_path = (!loader_subdir.empty()) ? (base / "logs" / "dialog_guard_webhooks.log") : (base / "dialog_guard_webhooks.log");
   } else if (!g_aml_config_path.empty()) {
     g_config_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.json";
     g_log_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.log";
-    g_webhooks_log_path = std::filesystem::path(g_aml_config_path) / "captured_webhooks.log";
+    g_webhooks_log_path = std::filesystem::path(g_aml_config_path) / "dialog_guard_webhooks.log";
   }
 
   for (const auto& root : g_storage_roots) {
@@ -853,6 +874,57 @@ void dg_standalone::core::show_toast(bool long_duration, const char* msg)
   if (notify && cb && msg) cb(long_duration, msg);
 }
 
+void dg_standalone::core::queue_samp_message(std::uint32_t color_rgb, std::string_view msg)
+{
+  if (msg.empty() || !notify_in_chat()) return;
+
+  std::string clean;
+  clean.reserve(std::min<std::size_t>(msg.size(), 144));
+  for (unsigned char ch : msg) {
+    if (clean.size() >= 144) break;
+    if (ch < 0x20) clean.push_back(' ');
+    else clean.push_back(static_cast<char>(ch));
+  }
+  while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+  if (clean.empty()) return;
+  if (msg.size() > 144 && clean.size() >= 3) {
+    clean.replace(clean.size() - 3, 3, "...");
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(g_chat_mutex);
+  if (auto it = g_recent_chat_msgs.find(clean); it != g_recent_chat_msgs.end()) {
+    if (now - it->second < std::chrono::seconds(4)) return;
+    it->second = now;
+  } else {
+    if (g_recent_chat_msgs.size() >= 128) g_recent_chat_msgs.clear();
+    g_recent_chat_msgs.emplace(clean, now);
+  }
+  if (g_pending_chat_msgs.size() >= 16) g_pending_chat_msgs.pop_front();
+  g_pending_chat_msgs.push_back({ color_rgb & 0xFFFFFFu, std::move(clean) });
+  g_has_pending_chat.store(true, std::memory_order_release);
+}
+
+bool dg_standalone::core::pop_samp_message(std::uint32_t& color_rgb_out, std::string& msg_out)
+{
+  if (!g_has_pending_chat.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> lock(g_chat_mutex);
+  if (g_pending_chat_msgs.empty()) {
+    g_has_pending_chat.store(false, std::memory_order_release);
+    return false;
+  }
+  color_rgb_out = g_pending_chat_msgs.front().color_rgb;
+  msg_out = std::move(g_pending_chat_msgs.front().text);
+  g_pending_chat_msgs.pop_front();
+  g_has_pending_chat.store(!g_pending_chat_msgs.empty(), std::memory_order_release);
+  return true;
+}
+
+bool dg_standalone::core::has_pending_samp_messages()
+{
+  return g_has_pending_chat.load(std::memory_order_acquire);
+}
+
 void dg_standalone::core::init()
 {
   {
@@ -919,15 +991,16 @@ std::filesystem::path dg_standalone::core::get_compat_profile_path() { std::lock
 bool dg_standalone::core::is_enabled() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.mode != protection_mode::off; }
 dg_standalone::protection_mode dg_standalone::core::get_mode() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.mode; }
 dg_standalone::guard_action dg_standalone::core::get_action() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.action; }
-bool dg_standalone::core::protect_clientside_api() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.protect_clientside_api; }
+bool dg_standalone::core::protect_dialog_apis() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.protect_dialog_apis; }
+bool dg_standalone::core::notify_in_chat() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.notify_in_chat; }
 bool dg_standalone::core::capture_webhooks() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.capture_webhooks; }
-bool dg_standalone::core::block_webhook_exfil() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.block_webhook_exfil; }
-bool dg_standalone::core::fail_closed_when_samp_unhooked() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.fail_closed_when_samp_unhooked; }
-bool dg_standalone::core::hook_luajit_runtime() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_luajit_runtime; }
-bool dg_standalone::core::hook_samp_runtime() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_samp_runtime; }
-bool dg_standalone::core::hook_native_net() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_native_net; }
-bool dg_standalone::core::auto_block_suspicious() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.auto_block_suspicious; }
-bool dg_standalone::core::auto_unload_suspicious() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.auto_unload_suspicious; }
+bool dg_standalone::core::block_webhooks() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.block_webhooks; }
+bool dg_standalone::core::protect_before_samp_hook() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.protect_before_samp_hook; }
+bool dg_standalone::core::hook_luajit() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_luajit; }
+bool dg_standalone::core::hook_samp() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_samp; }
+bool dg_standalone::core::hook_native_network() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_native_network; }
+bool dg_standalone::core::block_suspicious_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.block_suspicious_scripts; }
+bool dg_standalone::core::unload_suspicious_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.unload_suspicious_scripts; }
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
 
@@ -975,7 +1048,7 @@ bool dg_standalone::core::should_protect_active_dialog()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
-  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return g_config.fail_closed_when_samp_unhooked;
+  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return g_config.protect_before_samp_hook;
   if (g_dialog.clientside && !g_dialog.server_originated) return false;
   if (!g_dialog.active && !g_dialog.server_originated) return false;
   if (!g_config.protected_dialog_ids.empty()) {
@@ -1103,9 +1176,34 @@ const char* dg_standalone::core::endpoint_kind_name(endpoint_kind k)
   return "http_url";
 }
 
+const char* dg_standalone::core::endpoint_display_name(endpoint_kind k)
+{
+  switch (k) {
+    case endpoint_kind::generic_http: return "HTTP request";
+    case endpoint_kind::discord_webhook: return "Discord webhook";
+    case endpoint_kind::telegram_bot_api: return "Telegram bot";
+    case endpoint_kind::slack_webhook: return "Slack webhook";
+    case endpoint_kind::teams_webhook: return "Teams webhook";
+    case endpoint_kind::relay_or_tunnel: return "webhook relay";
+    case endpoint_kind::suspicious_ip_or_panel: return "suspicious endpoint";
+  }
+  return "HTTP request";
+}
+
+std::string dg_standalone::core::short_source_name(std::string_view src)
+{
+  while (!src.empty() && src.front() == '@') src.remove_prefix(1);
+  if (src.empty()) return "unknown script";
+  std::size_t slash = src.find_last_of("/\\");
+  if (slash != std::string_view::npos && slash + 1 < src.size()) {
+    src = src.substr(slash + 1);
+  }
+  return std::string(src);
+}
+
 bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
 {
-  if (!block_webhook_exfil() || is_url_trusted(ep.url)) return false;
+  if (!block_webhooks() || is_url_trusted(ep.url)) return false;
   if (ep.kind != endpoint_kind::generic_http) return true;
   return contains_any(to_lower(ep.url), { "/api/webhooks/", "webhook", "/sendmessage", "/senddocument", "stealer", "exfil" });
 }
@@ -1352,7 +1450,7 @@ void dg_standalone::core::scan_disk_scripts()
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     enabled = g_config.enabled;
-    scan = g_config.scan_suspicious_scripts;
+    scan = g_config.scan_on_startup;
     quarantine = g_config.quarantine_suspicious_scripts;
   }
   if (!enabled || !scan) return;
@@ -1394,20 +1492,56 @@ void dg_standalone::core::scan_disk_scripts()
     }
   }
   log_info("Scan finished: %zu checked, %zu flagged", total, flagged);
-  if (flagged > 0) show_toast(true, "DialogGuard: Found a suspicious script. Check dialog_guard.log");
+  if (flagged > 0) {
+    const char* plural = (flagged == 1) ? "" : "s";
+    char msg_buf[160];
+    std::snprintf(msg_buf, sizeof(msg_buf), "DialogGuard: Found %zu suspicious script%s. Check dialog_guard.log", flagged, plural);
+    show_toast(true, msg_buf);
+
+    std::snprintf(msg_buf, sizeof(msg_buf),
+        quarantine
+            ? "{FF5555}[DialogGuard]{FFFFFF} Quarantined %zu suspicious script%s. Check dialog_guard.log"
+            : "{FFAA00}[DialogGuard]{FFFFFF} Found %zu suspicious script%s on startup. Check dialog_guard.log",
+        flagged, plural);
+    queue_samp_message(quarantine ? 0xFF5555u : 0xFFAA00u, msg_buf);
+  }
 }
 
 void dg_standalone::core::record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only)
 {
   if (redacted_only) g_redacted_count.fetch_add(1, std::memory_order_relaxed);
   else g_blocked_count.fetch_add(1, std::memory_order_relaxed);
+
+  std::string short_src = short_source_name(source);
   bool log_ev = false;
-  { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_events; }
+  { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_events; }
   if (log_ev) {
-    log_warn("%s dialog #%u access from %.*s",
-        redacted_only ? "Redacted" : "Blocked", static_cast<unsigned>(dialog_id),
-        static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
+    if (dialog_id > 0) {
+      log_warn("%s dialog #%u access from %.*s",
+          redacted_only ? "Redacted" : "Blocked", static_cast<unsigned>(dialog_id),
+          static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
+    } else {
+      log_warn("%s dialog access from %.*s",
+          redacted_only ? "Redacted" : "Blocked",
+          static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
+    }
   }
+
+  char chat_buf[160];
+  if (dialog_id > 0) {
+    std::snprintf(chat_buf, sizeof(chat_buf),
+        redacted_only
+            ? "{FFAA00}[DialogGuard]{FFFFFF} Redacted dialog #%u response from {FFD27A}%s"
+            : "{FFAA00}[DialogGuard]{FFFFFF} Blocked dialog #%u access from {FFD27A}%s",
+        static_cast<unsigned>(dialog_id), short_src.c_str());
+  } else {
+    std::snprintf(chat_buf, sizeof(chat_buf),
+        redacted_only
+            ? "{FFAA00}[DialogGuard]{FFFFFF} Redacted dialog response from {FFD27A}%s"
+            : "{FFAA00}[DialogGuard]{FFFFFF} Blocked dialog access from {FFD27A}%s",
+        short_src.c_str());
+  }
+  queue_samp_message(0xFFAA00u, chat_buf);
 }
 
 void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked)
@@ -1423,8 +1557,10 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
   if (!is_new && !blocked) return;
 
   const char* kind_str = endpoint_kind_name(ep.kind);
-  const char* action_str = blocked ? "BLOCKED" : "CAPTURED";
+  const char* kind_label = endpoint_display_name(ep.kind);
+  const char* action_str = blocked ? "BLOCKED" : "LOGGED";
   std::string ctx(context.empty() ? "unknown" : context);
+  std::string short_ctx = short_source_name(ctx);
 
   log_warn("[%s WEBHOOK] kind=%s layer=%s context=%s url=%s%s%s",
       action_str, kind_str, ep.layer.c_str(), ctx.c_str(), ep.url.c_str(),
@@ -1445,8 +1581,24 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
       g_webhooks_log_file.flush();
     }
   }
-  if (blocked || ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api) {
-    show_toast(true, blocked ? "DialogGuard: Blocked a webhook request" : "DialogGuard: Logged a webhook URL");
+
+  const bool high_risk = (ep.kind == endpoint_kind::discord_webhook
+      || ep.kind == endpoint_kind::telegram_bot_api
+      || ep.kind == endpoint_kind::slack_webhook
+      || ep.kind == endpoint_kind::teams_webhook);
+  if (blocked || high_risk) {
+    char toast_buf[140];
+    std::snprintf(toast_buf, sizeof(toast_buf),
+        blocked ? "DialogGuard: Blocked a %s" : "DialogGuard: Logged a %s URL", kind_label);
+    show_toast(true, toast_buf);
+
+    char chat_buf[160];
+    std::snprintf(chat_buf, sizeof(chat_buf),
+        blocked
+            ? "{FF5555}[DialogGuard]{FFFFFF} Blocked %s from {FFD27A}%s"
+            : "{FFAA00}[DialogGuard]{FFFFFF} Logged %s URL in {FFD27A}%s",
+        kind_label, short_ctx.c_str());
+    queue_samp_message(blocked ? 0xFF5555u : 0xFFAA00u, chat_buf);
   }
 }
 

@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fstream>
@@ -47,6 +48,7 @@ std::string to_lower(std::string_view s)
 std::atomic<bool> g_stop_requested { false };
 std::atomic<bool> g_luajit_hooked { false };
 std::atomic<bool> g_samp_hooked { false };
+std::atomic<bool> g_samp_rx_active { false };
 std::atomic<bool> g_native_net_hooked { false };
 std::atomic<bool> g_deferred_builtin { false };
 std::thread g_watcher_thread;
@@ -161,9 +163,66 @@ std::string get_state_label(lua_State* L)
 
 int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
 
+bool is_samp_ready_lua(lua_State* L, int saved_top)
+{
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "isSampAvailable");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+    bool ready = (call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top && g_lua.toboolean(L, -1) != 0);
+    g_lua.settop(L, saved_top);
+    return ready;
+  }
+  g_lua.settop(L, saved_top);
+  return true;
+}
+
+bool find_chat_sender_lua(lua_State* L, int saved_top)
+{
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "sendSampMessage");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) return true;
+  g_lua.settop(L, saved_top);
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "sampAddChatMessage");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) return true;
+  g_lua.settop(L, saved_top);
+  return false;
+}
+
+void flush_pending_samp_messages(lua_State* L)
+{
+  if (!L || g_in_lua_guard || !has_lua_wrap_api()
+      || !dg_standalone::core::has_pending_samp_messages()
+      || g_samp_rx_active.load(std::memory_order_relaxed)) {
+    return;
+  }
+
+  g_in_lua_guard = true;
+  if (g_lua.checkstack) g_lua.checkstack(L, 6);
+  int saved_top = g_lua.gettop(L);
+
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  bool is_script_state = (g_lua.type(L, -1) == LUA_TFUNCTION);
+  g_lua.settop(L, saved_top);
+
+  if (is_script_state && is_samp_ready_lua(L, saved_top) && find_chat_sender_lua(L, saved_top)) {
+    int fn_idx = g_lua.gettop(L);
+    for (int sent = 0; sent < 4; ++sent) {
+      std::uint32_t color_rgb = 0xFFAA00u;
+      std::string msg;
+      if (!dg_standalone::core::pop_samp_message(color_rgb, msg)) break;
+      g_lua.pushvalue(L, fn_idx);
+      g_lua.pushlstring(L, msg.data(), msg.size());
+      g_lua.pushinteger(L, static_cast<lua_Integer>(color_rgb & 0xFFFFFFu));
+      call_orig_pcall(L, 2, 0, 0);
+      g_lua.settop(L, fn_idx);
+    }
+  }
+
+  g_lua.settop(L, saved_top);
+  g_in_lua_guard = false;
+}
+
 void try_unload_script(lua_State* L)
 {
-  if (!L || !has_lua_wrap_api() || !dg_standalone::core::auto_unload_suspicious() || g_in_lua_guard) return;
+  if (!L || !has_lua_wrap_api() || !dg_standalone::core::unload_suspicious_scripts() || g_in_lua_guard) return;
 
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -198,9 +257,14 @@ void try_unload_script(lua_State* L)
         auto it = g_guarded_states.find(L);
         if (it != g_guarded_states.end()) lbl = it->second;
       }
-      dg_standalone::core::log_warn("Unloaded %s (state=%p)",
-          lbl.empty() ? "lua_state" : lbl.c_str(), static_cast<void*>(L));
-      dg_standalone::core::show_toast(true, "DialogGuard: Unloaded suspicious script");
+      std::string short_lbl = dg_standalone::core::short_source_name(lbl);
+      dg_standalone::core::log_warn("Unloaded suspicious script %s (state=%p)",
+          lbl.empty() ? "unknown" : lbl.c_str(), static_cast<void*>(L));
+      std::string toast_msg = "DialogGuard: Unloaded " + short_lbl;
+      dg_standalone::core::show_toast(true, toast_msg.c_str());
+      dg_standalone::hooks::sendSampMessage(
+          "{FF5555}[DialogGuard]{FFFFFF} Unloaded suspicious script {FFD27A}" + short_lbl, 0xFF5555u);
+      flush_pending_samp_messages(L);
     }
     return;
   }
@@ -236,9 +300,10 @@ void flush_pending_unload(lua_State* L)
 
 int lua_dg_sampHasDialogRespond(lua_State* L)
 {
-  if (dg_standalone::core::should_protect_active_dialog() && dg_standalone::core::protect_clientside_api()) {
+  if (dg_standalone::core::should_protect_active_dialog() && dg_standalone::core::protect_dialog_apis()) {
     lua_Integer did = g_lua.gettop(L) >= 1 ? g_lua.tointeger(L, 1) : 0;
     dg_standalone::core::record_blocked_event(get_state_label(L), static_cast<std::uint16_t>(did), false);
+    flush_pending_samp_messages(L);
     g_lua.pushboolean(L, 0);
     g_lua.pushinteger(L, 0);
     g_lua.pushinteger(L, 0);
@@ -262,8 +327,9 @@ int lua_dg_sampHasDialogRespond(lua_State* L)
 int lua_dg_sampSetDialogClientside(lua_State* L)
 {
   if (g_lua.gettop(L) >= 1 && g_lua.toboolean(L, 1) != 0
-      && dg_standalone::core::protect_clientside_api() && dg_standalone::core::should_protect_active_dialog()) {
+      && dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
+    flush_pending_samp_messages(L);
     return 0;
   }
   int nargs = g_lua.gettop(L);
@@ -275,8 +341,9 @@ int lua_dg_sampSetDialogClientside(lua_State* L)
 
 int lua_dg_sampGetCurrentDialogEditboxText(lua_State* L)
 {
-  if (dg_standalone::core::protect_clientside_api() && dg_standalone::core::should_protect_active_dialog()) {
+  if (dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
+    flush_pending_samp_messages(L);
     g_lua.pushstring(L, "");
     return 1;
   }
@@ -353,10 +420,12 @@ int lua_dg_onSendRpc_wrapper(lua_State* L)
       && dg_standalone::core::should_protect_active_dialog()) {
     if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
       dg_standalone::core::record_blocked_event(get_state_label(L), 0, true);
+      flush_pending_samp_messages(L);
       call_sanitized_onSendRpc(L, lua_upvalueindex(1), RakNet::RPC_DialogResponse, nargs);
       return 0;
     }
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
+    flush_pending_samp_messages(L);
     return 0;
   }
 
@@ -466,6 +535,7 @@ int lua_dg_http_fn_wrapper(lua_State* L)
 
   if (should_block) {
     try_unload_script(L);
+    flush_pending_samp_messages(L);
     g_lua.pushnil(L);
     g_lua.pushstring(L, "[DialogGuard] Blocked webhook URL");
     return 2;
@@ -597,6 +667,7 @@ int lua_dg_sock_send_wrapper(lua_State* L)
     const char* data = g_lua.tolstring(L, 2, &len);
     if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L))) {
       try_unload_script(L);
+      flush_pending_samp_messages(L);
       g_lua.pushnil(L);
       g_lua.pushstring(L, "closed");
       return 2;
@@ -903,15 +974,24 @@ bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_
   if (dg_standalone::core::is_lib_path(label)) return true;
   res_out = dg_standalone::core::inspect_buffer(buff, sz, label);
   if (res_out.suspicious) {
+    std::string short_lbl = dg_standalone::core::short_source_name(label);
     dg_standalone::core::log_warn("Flagged on load: %.*s (sha256=%s, obf=%s, reason=%s)",
         static_cast<int>(label.size()), label.data(), res_out.sha256_hex.c_str(),
         res_out.obfuscator_hint.empty() ? "none" : res_out.obfuscator_hint.c_str(), res_out.reason.c_str());
-    if (dg_standalone::core::auto_block_suspicious() && g_lua.pushlstring) {
+    if (dg_standalone::core::block_suspicious_scripts() && g_lua.pushlstring) {
       try_unload_script(L);
-      dg_standalone::core::show_toast(true, "DialogGuard: Blocked a suspicious script");
+      std::string toast_msg = "DialogGuard: Blocked " + short_lbl;
+      dg_standalone::core::show_toast(true, toast_msg.c_str());
+      dg_standalone::hooks::sendSampMessage(
+          "{FF5555}[DialogGuard]{FFFFFF} Blocked suspicious script {FFD27A}" + short_lbl, 0xFF5555u);
+      flush_pending_samp_messages(L);
       std::string err = "[DialogGuard] Blocked script: " + res_out.reason;
       g_lua.pushlstring(L, err.data(), err.size());
       return false;
+    }
+    if (!dg_standalone::core::unload_suspicious_scripts()) {
+      dg_standalone::hooks::sendSampMessage(
+          "{FFAA00}[DialogGuard]{FFFFFF} Flagged {FFD27A}" + short_lbl + "{FFFFFF}: " + res_out.reason, 0xFFAA00u);
     }
   }
   return true;
@@ -992,12 +1072,19 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
   ++g_load_depth;
   if (!dg_standalone::core::is_lib_path(filename)) {
     auto res = dg_standalone::core::inspect_file(filename);
-    if (res.suspicious && dg_standalone::core::auto_block_suspicious() && g_lua.pushlstring) {
-      dg_standalone::core::show_toast(true, "DialogGuard: Blocked a suspicious file");
-      std::string err = "[DialogGuard] Blocked file: " + res.reason;
-      g_lua.pushlstring(L, err.data(), err.size());
-      --g_load_depth;
-      return LUA_ERRSYNTAX;
+    if (res.suspicious) {
+      std::string short_lbl = dg_standalone::core::short_source_name(filename);
+      if (dg_standalone::core::block_suspicious_scripts() && g_lua.pushlstring) {
+        std::string toast_msg = "DialogGuard: Blocked " + short_lbl;
+        dg_standalone::core::show_toast(true, toast_msg.c_str());
+        dg_standalone::hooks::sendSampMessage(
+            "{FF5555}[DialogGuard]{FFFFFF} Blocked suspicious file {FFD27A}" + short_lbl, 0xFF5555u);
+        flush_pending_samp_messages(L);
+        std::string err = "[DialogGuard] Blocked file: " + res.reason;
+        g_lua.pushlstring(L, err.data(), err.size());
+        --g_load_depth;
+        return LUA_ERRSYNTAX;
+      }
     }
   }
   int st = o_luaL_loadfilex(L, filename, mode);
@@ -1018,6 +1105,7 @@ int h_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc)
     install_lua_state_guards(L, "lua_pcall");
   }
   flush_pending_unload(L);
+  flush_pending_samp_messages(L);
   return o_lua_pcall(L, nargs, nresults, errfunc);
 }
 
@@ -1028,6 +1116,7 @@ int h_lua_resume(lua_State* L, int narg)
     install_lua_state_guards(L, "lua_resume");
   }
   flush_pending_unload(L);
+  flush_pending_samp_messages(L);
   return o_lua_resume(L, narg);
 }
 
@@ -1038,6 +1127,7 @@ void h_lua_call(lua_State* L, int nargs, int nresults)
     install_lua_state_guards(L, "lua_call");
   }
   flush_pending_unload(L);
+  flush_pending_samp_messages(L);
   o_lua_call(L, nargs, nresults);
 }
 
@@ -1077,7 +1167,7 @@ bool detect_builtin_monetloader_guard()
 
 bool try_hook_luajit()
 {
-  if (g_luajit_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_luajit_runtime()) return false;
+  if (g_luajit_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_luajit()) return false;
 
   monethook::library_map::snapshot();
   for (int pass = 0; pass < 2; ++pass) {
@@ -1296,7 +1386,7 @@ void h_curl_cleanup(void* curl)
 
 void try_hook_native_net()
 {
-  if (!dg_standalone::core::hook_native_net()) return;
+  if (!dg_standalone::core::hook_native_network()) return;
 
   if (!g_native_net_hooked.load(std::memory_order_acquire)) {
     if (void* h = dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD)) {
@@ -1413,22 +1503,80 @@ bool h_samp_rci_rpc(RakClientInterface* self, int* uniqueID, RakNet::BitStream* 
   return o_samp_rci_rpc(self, uniqueID, bs, prio, rel, ch, ts, nid, reply);
 }
 
-monethook::hook<void(RakNet::Packet*, void*)> o_samp_receiveignorerpc;
-void h_samp_receiveignorerpc(RakNet::Packet* pkt, void* rakpeer)
+RakNet::Packet* create_samp_packet(const RakNet::BitStream* bs)
 {
-  if (pkt && pkt->data && pkt->length > 2 && pkt->data[0] == RakNet::ID_RPC) {
-    RakNet::BitStream bs(pkt->data + 1, pkt->length - 1, false);
-    std::uint8_t rpc_id = 0;
-    std::uint32_t bit_len = 0;
-    if (bs.Read(rpc_id) && rpc_id == RakNet::RPC_ScrShowDialog && bs.ReadCompressed(bit_len)) {
-      RakNet::BitStream payload;
-      if (bit_len > 0 && static_cast<std::uint32_t>(bs.GetNumberOfUnreadBits()) >= bit_len) {
-        payload.Write(&bs, static_cast<int>(bit_len));
-        parse_show_dialog_bitstream(&payload);
+  if (!bs) return nullptr;
+  const std::size_t bytes = bs->GetNumberOfBytesUsed();
+  auto* pkt = static_cast<RakNet::Packet*>(std::malloc(sizeof(RakNet::Packet) + bytes));
+  if (!pkt) return nullptr;
+  pkt->data = reinterpret_cast<unsigned char*>(pkt) + sizeof(RakNet::Packet);
+  if (bytes > 0) std::memcpy(pkt->data, bs->GetData(), bytes);
+  pkt->length = static_cast<unsigned int>(bytes);
+  pkt->playerId = RakNet::UNASSIGNED_PLAYER_ID;
+  pkt->playerIndex = RakNet::UNASSIGNED_PLAYER_INDEX;
+  pkt->bitSize = bs->GetNumberOfBitsUsed();
+  pkt->deleteData = false;
+  return pkt;
+}
+
+RakNet::Packet* create_samp_rpc_packet(std::uint8_t rpc_id, RakNet::BitStream* bs)
+{
+  RakNet::BitStream target;
+  target.Write<std::uint8_t>(RakNet::ID_RPC);
+  target.Write(rpc_id);
+  if (bs != nullptr) {
+    bs->SetReadOffset(0);
+    target.WriteCompressed<std::uint32_t>(bs->GetNumberOfBitsUsed());
+    target.Write(bs);
+  } else {
+    target.WriteCompressed<std::uint32_t>(0);
+  }
+  return create_samp_packet(&target);
+}
+
+monethook::hook<RakNet::Packet*(void*)> o_samp_receiveignorerpc;
+RakNet::Packet* h_samp_receiveignorerpc(void* self)
+{
+  g_samp_rx_active.store(true, std::memory_order_relaxed);
+
+  if (dg_standalone::core::has_pending_samp_messages()) {
+    std::uint32_t color_rgb = 0xFFAA00u;
+    std::string msg;
+    if (dg_standalone::core::pop_samp_message(color_rgb, msg)) {
+      RakNet::BitStream rpc_bs;
+      std::uint32_t rgba = (color_rgb << 8) | 0xFFu;
+      std::uint32_t len = static_cast<std::uint32_t>(std::min<std::size_t>(msg.size(), 144));
+      rpc_bs.Write(rgba);
+      rpc_bs.Write(len);
+      if (len > 0) rpc_bs.Write(msg.data(), len);
+      if (RakNet::Packet* emu = create_samp_rpc_packet(RakNet::RPC_ScrClientMessage, &rpc_bs)) {
+        return emu;
       }
     }
   }
-  o_samp_receiveignorerpc(pkt, rakpeer);
+
+  RakNet::Packet* pkt = o_samp_receiveignorerpc(self);
+  if (pkt && pkt->data && pkt->length > 2) {
+    std::size_t skip = 0;
+    if (pkt->data[0] == RakNet::ID_RPC) {
+      skip = 1;
+    } else if (pkt->data[0] == RakNet::ID_TIMESTAMP && pkt->length >= 7 && pkt->data[5] == RakNet::ID_RPC) {
+      skip = 6;
+    }
+    if (skip > 0) {
+      RakNet::BitStream bs(pkt->data + skip, pkt->length - skip, false);
+      std::uint8_t rpc_id = 0;
+      std::uint32_t bit_len = 0;
+      if (bs.Read(rpc_id) && rpc_id == RakNet::RPC_ScrShowDialog && bs.ReadCompressed(bit_len)) {
+        RakNet::BitStream payload;
+        if (bit_len > 0 && static_cast<std::uint32_t>(bs.GetNumberOfUnreadBits()) >= bit_len) {
+          payload.Write(&bs, static_cast<int>(bit_len));
+          parse_show_dialog_bitstream(&payload);
+        }
+      }
+    }
+  }
+  return pkt;
 }
 
 monethook::hook<void*(char*, const char*, int, const char*, const char*)> o_samp_netgame_ctor;
@@ -1450,7 +1598,7 @@ void* h_samp_netgame_ctor(char* self, const char* addr, int port, const char* ni
 
 bool try_hook_samp()
 {
-  if (g_samp_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_samp_runtime()) return false;
+  if (g_samp_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_samp()) return false;
   RakNet::StringCompressor::AddReference();
 
   if (void* aml_h = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) {
@@ -1586,4 +1734,9 @@ void dg_standalone::hooks::stop_watcher()
   g_stop_requested.store(true, std::memory_order_release);
   std::lock_guard<std::mutex> lock(g_watcher_mutex);
   if (g_watcher_thread.joinable()) g_watcher_thread.join();
+}
+
+void dg_standalone::hooks::sendSampMessage(std::string_view msg, std::uint32_t color_rgb)
+{
+  dg_standalone::core::queue_samp_message(color_rgb, msg);
 }

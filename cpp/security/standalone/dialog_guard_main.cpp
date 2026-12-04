@@ -60,7 +60,7 @@ __attribute__((constructor)) void dg_on_so_load()
 int api_is_enabled() { return dg_standalone::core::is_enabled() ? 1 : 0; }
 int api_get_mode() { return static_cast<int>(dg_standalone::core::get_mode()); }
 int api_get_action() { return static_cast<int>(dg_standalone::core::get_action()); }
-int api_protect_clientside_api() { return dg_standalone::core::protect_clientside_api() ? 1 : 0; }
+int api_protect_clientside_api() { return dg_standalone::core::protect_dialog_apis() ? 1 : 0; }
 uint64_t api_get_blocked_count() { return dg_standalone::core::blocked_count(); }
 uint64_t api_get_redacted_count() { return dg_standalone::core::redacted_count(); }
 uint64_t api_get_scanned_scripts_count() { return dg_standalone::core::scanned_scripts_count(); }
@@ -93,6 +93,13 @@ int api_get_last_captured_webhook(char* url_out, size_t url_cap)
   return 1;
 }
 
+int api_send_samp_message(uint32_t color_rgb, const char* msg)
+{
+  if (!msg || !*msg) return 0;
+  dg_standalone::hooks::sendSampMessage(msg, color_rgb);
+  return 1;
+}
+
 const DialogGuardAPI g_api {
   sizeof(DialogGuardAPI),
   DIALOG_GUARD_API_VERSION,
@@ -108,7 +115,8 @@ const DialogGuardAPI g_api {
   api_inspect_lua_buffer,
   api_is_active_dialog_protected,
   api_get_captured_webhooks_count,
-  api_get_last_captured_webhook
+  api_get_last_captured_webhook,
+  api_send_samp_message
 };
 
 } // namespace
