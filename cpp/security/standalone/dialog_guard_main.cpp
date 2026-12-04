@@ -16,7 +16,7 @@
 namespace {
 
 std::atomic<bool> g_started { false };
-aml::ModInfo g_mod_info("net.monetloader.dialogguard", "DialogGuard", 2, 0, 0, "MonetLoaderOSS");
+aml::ModInfo g_mod_info("com.aarmaaa28.dialogguard", "DialogGuard", 2, 0, 0, "Aarmaaa28");
 aml::IAML* g_aml = nullptr;
 
 void toast_via_aml(bool long_duration, const char* msg)

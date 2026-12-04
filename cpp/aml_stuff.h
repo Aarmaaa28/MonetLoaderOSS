@@ -23,19 +23,16 @@ class ModInfo {
     this->szGUID[sizeof(ModInfo::szGUID) - 1] = '\0';
     std::strncpy(this->szName, szName, sizeof(ModInfo::szName));
     this->szName[sizeof(ModInfo::szName) - 1] = '\0';
-    std::strncpy(this->szVersion, szVersion, sizeof(ModInfo::szVersion));
+    std::strncpy(this->szVersion, PROJECT_VERSION, sizeof(ModInfo::szVersion));
     this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
     std::strncpy(this->szAuthor, szAuthor, sizeof(ModInfo::szAuthor));
     this->szAuthor[sizeof(ModInfo::szAuthor) - 1] = '\0';
 
-    /* GUID should be lowcase */
+    /* GUID should be lowercase */
     for (int i = 0; this->szGUID[i] != '\0'; ++i) {
-      this->szGUID[i] = std::tolower((int)(this->szGUID[i]));
+      this->szGUID[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(this->szGUID[i])));
     }
 
-    std::strncpy(this->szVersion, PROJECT_VERSION, sizeof(ModInfo::szVersion));
-    this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
-  
     version.major = major;
     version.minor = minor;
     version.revision = patch;

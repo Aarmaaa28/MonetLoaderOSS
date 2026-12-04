@@ -88,9 +88,6 @@ void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 
 std::filesystem::path get_compat_profile_path();
-std::filesystem::path get_log_path();
-std::filesystem::path get_webhooks_log_path();
-std::filesystem::path get_config_path();
 
 bool is_enabled();
 protection_mode get_mode();
@@ -106,12 +103,10 @@ bool auto_block_suspicious();
 bool auto_unload_suspicious();
 
 void set_samp_tracker_active(bool active);
-bool is_samp_tracker_active();
 
 void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text);
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
-void set_dialog_clientside(bool clientside);
 bool should_protect_active_dialog();
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);
@@ -139,17 +134,12 @@ std::uint64_t flagged_scripts_count();
 std::uint64_t captured_webhooks_count();
 std::string last_captured_webhook();
 
-void secure_zero(void* ptr, std::size_t len);
-
 } // namespace core
 
 namespace hooks {
 
 void start_watcher();
 void stop_watcher();
-bool is_luajit_hooked();
-bool is_samp_hooked();
-bool is_deferred_to_builtin();
 
 } // namespace hooks
 } // namespace dg_standalone

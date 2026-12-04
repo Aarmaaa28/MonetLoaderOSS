@@ -693,21 +693,30 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     }
 
     // table.concat({"a","b",...})
-    std::string low = to_lower(folded);
-    for (std::size_t p = low.find("table.concat"); p != std::string::npos && layers.size() < 256; p = low.find("table.concat", p + 12)) {
-      std::size_t b1 = folded.find('{', p), b2 = (b1 != std::string::npos) ? folded.find('}', b1) : std::string::npos;
-      if (b1 != std::string::npos && b2 != std::string::npos && b2 - b1 < 16384) {
-        std::string joined;
-        for (std::size_t k = b1 + 1; k < b2; ++k) {
-          if (folded[k] == '"' || folded[k] == '\'') {
-            char q = folded[k++];
-            while (k < b2 && folded[k] != q) {
-              if (folded[k] == '\\' && k + 1 < b2) ++k;
-              joined.push_back(folded[k++]);
+    bool maybe_concat = false;
+    for (std::size_t k = 0; k + 12 <= folded.size(); ++k) {
+      if ((folded[k] == 't' || folded[k] == 'T') && (folded[k + 6] == 'c' || folded[k + 6] == 'C')) {
+        maybe_concat = true;
+        break;
+      }
+    }
+    if (maybe_concat) {
+      std::string low = to_lower(folded);
+      for (std::size_t p = low.find("table.concat"); p != std::string::npos && layers.size() < 256; p = low.find("table.concat", p + 12)) {
+        std::size_t b1 = folded.find('{', p), b2 = (b1 != std::string::npos) ? folded.find('}', b1) : std::string::npos;
+        if (b1 != std::string::npos && b2 != std::string::npos && b2 - b1 < 16384) {
+          std::string joined;
+          for (std::size_t k = b1 + 1; k < b2; ++k) {
+            if (folded[k] == '"' || folded[k] == '\'') {
+              char q = folded[k++];
+              while (k < b2 && folded[k] != q) {
+                if (folded[k] == '\\' && k + 1 < b2) ++k;
+                joined.push_back(folded[k++]);
+              }
             }
           }
+          if (joined.size() >= 6) add_layer(std::move(joined));
         }
-        if (joined.size() >= 6) add_layer(std::move(joined));
       }
     }
 
@@ -906,9 +915,6 @@ void dg_standalone::core::reload_config()
 }
 
 std::filesystem::path dg_standalone::core::get_compat_profile_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_compat_profile_path; }
-std::filesystem::path dg_standalone::core::get_log_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_log_path; }
-std::filesystem::path dg_standalone::core::get_webhooks_log_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_webhooks_log_path; }
-std::filesystem::path dg_standalone::core::get_config_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config_path; }
 
 bool dg_standalone::core::is_enabled() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.mode != protection_mode::off; }
 dg_standalone::protection_mode dg_standalone::core::get_mode() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.mode; }
@@ -924,7 +930,6 @@ bool dg_standalone::core::auto_block_suspicious() { std::lock_guard<std::mutex> 
 bool dg_standalone::core::auto_unload_suspicious() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.auto_unload_suspicious; }
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
-bool dg_standalone::core::is_samp_tracker_active() { return g_samp_tracker_active.load(std::memory_order_acquire); }
 
 void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text)
 {
@@ -964,14 +969,6 @@ void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
     g_dialog.active = false;
     g_dialog.server_originated = false;
   }
-}
-
-void dg_standalone::core::set_dialog_clientside(bool clientside)
-{
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (clientside && g_dialog.active && g_dialog.server_originated) return;
-  g_dialog.clientside = clientside;
-  if (clientside) g_dialog.server_originated = false;
 }
 
 bool dg_standalone::core::should_protect_active_dialog()
@@ -1272,7 +1269,9 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
     if (low.find("moonsec") != std::string::npos) { res.is_obfuscated = true; res.obfuscator_hint = "MoonSec"; }
     else if (low.find("luraph") != std::string::npos) { res.is_obfuscated = true; res.obfuscator_hint = "Luraph"; }
     else if (low.find("ironbrew") != std::string::npos) { res.is_obfuscated = true; res.obfuscator_hint = "IronBrew"; }
-    else if (low.find("wearedevs.net/obfuscator") != std::string::npos || low.find("prometheus") != std::string::npos) {
+    else if (low.find("hercules") != std::string::npos && contains_any(low, { "obfuscat", "github.com" })) {
+      res.is_obfuscated = true; res.obfuscator_hint = "Hercules";
+    } else if (low.find("wearedevs.net/obfuscator") != std::string::npos || low.find("prometheus") != std::string::npos) {
       res.is_obfuscated = true; res.obfuscator_hint = "WeAreDevs/Prometheus";
     } else if (contains_any(low, { "bit.bxor", "loadstring(" })) {
       res.is_obfuscated = true; res.obfuscator_hint = "XOR/DynamicLoad";
@@ -1285,8 +1284,8 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   });
   res.has_exfiltration = contains_any(low, {
       "socket.http", "ssl.https", "requests", "http.request", "asynchttprequest",
-      "discord.com/api/webhooks", "discordapp.com/api/webhooks", "api.telegram.org",
-      "bit.bxor", "loadstring(", "ffi.cdef", "io.popen"
+      "downloadurltofile", "discord.com/api/webhooks", "discordapp.com/api/webhooks",
+      "api.telegram.org", "bit.bxor", "loadstring(", "ffi.cdef", "io.popen", "curl_easy_setopt"
   });
 
   std::unordered_set<std::string> seen_urls;
@@ -1457,10 +1456,3 @@ std::uint64_t dg_standalone::core::scanned_scripts_count() { return g_scanned_co
 std::uint64_t dg_standalone::core::flagged_scripts_count() { return g_flagged_count.load(std::memory_order_relaxed); }
 std::uint64_t dg_standalone::core::captured_webhooks_count() { return g_captured_webhooks_count.load(std::memory_order_relaxed); }
 std::string dg_standalone::core::last_captured_webhook() { std::lock_guard<std::mutex> l(g_state_mutex); return g_last_captured_webhook; }
-
-void dg_standalone::core::secure_zero(void* ptr, std::size_t len)
-{
-  if (!ptr || len == 0) return;
-  volatile unsigned char* p = static_cast<volatile unsigned char*>(ptr);
-  while (len--) *p++ = 0;
-}

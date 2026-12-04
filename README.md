@@ -1,24 +1,34 @@
-# DialogGuard (`libdialogguard.so`)
+# DialogGuard
 
-Standalone universal Android SA-MP / Lua anti-stealer & webhook interceptor library (`armeabi-v7a` and `arm64-v8a`, 16 KB page-size aligned).
+Author: **Aarmaaa28**  
+Target: `libdialogguard.so` (`armeabi-v7a` / `arm64-v8a`, 16 KB page-aligned on arm64)
 
-## Features
-- **Universal Loading**: Works as an AML mod (`__GetModInfo` / `OnModLoad`), JNI library (`JNI_OnLoad`), `dlopen()` / `LD_PRELOAD` / `DT_NEEDED` plugin with zero hard runtime dependencies (`liblog.so`, `libdl.so`, `libc.so`, `libm.so` only).
-- **Dialog Anti-Stealer**: Protects SA-MP server password/sensitive dialogs (`RPC 61` / `RPC 62`) from untrusted Lua scripts (`onSendRpc`, `sampHasDialogRespond`, `sampSetDialogClientside`), with fail-closed fallback and `block` / `redact` modes.
-- **Deep Static + Bytecode + Deobfuscation Scanner**:
-  - Parses LuaJIT bytecode (`\x1bLJ`) `kgc` / `ktab` constant tables and PUC Lua bytecode strings.
-  - Multi-pass deobfuscator folding Lua string escapes (`\xHH`, `\DDD`), `..` string concatenation, `string.char(...)`, byte arrays (`table.concat`), `string.reverse(...)`, hex strings, Base64 payloads, and single-byte XOR payloads.
-  - Extracts Discord webhooks (`discord.com/api/webhooks/...`, `discordapp.com`, `ptb`/`canary`), Telegram Bot API URLs (`api.telegram.org/bot.../sendMessage`), and raw pastebin/exfiltration endpoints.
-- **Runtime Dynamic Stage & Network Interception**:
-  - Hooks LuaJIT `lua_loadx` / `lua_load` (plus `luaL_loadbufferx` / `luaL_loadfilex`) to inspect dynamically decrypted `loadstring()` stages and `effil` worker states.
-  - Wraps Lua `require()` HTTP clients (`requests`, `socket.http`, `ssl.https`, `http.request`).
-  - Hooks native TLS (`SSL_write`, `SSL_ctrl`, `SSL_set_tlsext_host_name`), `send`/`sendto`, and `getaddrinfo` to capture and optionally block webhook exfiltration even from heavily obfuscated scripts (Luraph, MoonSec, IronBrew, custom XOR/AES).
-- **Logs & Config**:
-  - Config: `<storage>/<loader>/security/dialog_guard.json` (or `<aml_config>/dialog_guard.json`)
-  - Security log: `dialog_guard.log`
-  - Extracted/blocked webhooks log: `captured_webhooks.log`
+DialogGuard is an Android SA-MP anti-stealer mod for MonetLoader and MoonLoader-style environments. It protects server login/password dialogs from untrusted Lua scripts, scans scripts and LuaJIT bytecode for hidden webhooks, and catches exfiltration attempts at the Lua and native network layers.
 
-## Build
-1. Configure with Android NDK (`r26d+`, `ANDROID_ABI=armeabi-v7a` or `arm64-v8a`, `ANDROID_PLATFORM=android-21`, `ANDROID_STL=c++_static`).
-2. Build target `dialogguard` (`libdialogguard.so`).
-3. Optional C ABI header for launchers: `cpp/security/standalone/dialog_guard_api.h`.
+## What it does
+
+- **Loads anywhere**: Exports AML hooks (`__GetModInfo`, `OnModPreLoad`, `OnModLoad`, `OnAllModsLoaded`, `OnModUnload`), `JNI_OnLoad`, a constructor fallback, and `DialogGuard_GetAPI` (`cpp/security/standalone/dialog_guard_api.h`). Only links against `liblog`, `libdl`, `libc`, and `libm` (LibreSSL crypto is linked statically for SHA-256).
+- **Server dialog protection**: Tracks `RPC 61` (`ShowDialog`) and `RPC 62` (`DialogResponse`) via `AMLSAMP` or `ReceiveIgnoreRPC` / `RakClientInterface::RPC`. When a password or sensitive dialog is active, untrusted scripts are blocked or redacted when calling `onSendRpc`, `sampHasDialogRespond`, `sampSetDialogClientside`, or `sampGetCurrentDialogEditboxText`.
+- **Static & bytecode inspection**: Scans `.lua` and `.luac` files (excluding `/lib/` library folders) on disk and during `lua_loadx` / `lua_load` / `luaL_loadbuffer*` / `luaL_loadfilex`. Parses LuaJIT `\x1bLJ` `kgc`/`ktab` constant tables, folds Lua string escapes and concatenations, evaluates byte arrays, decodes Base64/hex/reversed strings and single-byte XOR blobs, and flags obfuscators (MoonSec, Luraph, IronBrew, Hercules, Prometheus/WeAreDevs).
+- **Auto-unload on detection**: When `auto_unload_suspicious` is enabled (default), flagged scripts are unloaded via `thisScript():unload()` (including parent scripts when an `effil` worker thread triggers a detection).
+- **Network & webhook interception**: Wraps Lua HTTP/socket clients (`requests`, `socket.http`, `ssl.https`, `copas`, `asyncHttpRequest`, `downloadUrlToFile`, plus `socket.tcp`/`ssl.wrap` registry metatables) and hooks `SSL_write` / `SSL_ctrl` / `SSL_set_tlsext_host_name`, `send` / `sendto`, and `libcurl` (`curl_easy_setopt` / `curl_easy_perform`) to log and optionally block Discord, Telegram, Slack, Teams, or relay webhooks.
+
+## Files on device
+
+- Config: `<storage>/<loader>/security/dialog_guard.json` (or `<aml_config>/dialog_guard.json`)
+- General log: `dialog_guard.log`
+- Captured/blocked webhooks: `captured_webhooks.log`
+
+## Building
+
+Configure with Android NDK (`r26d+`):
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-21 \
+  -DANDROID_STL=c++_static \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target dialogguard --parallel
+```
