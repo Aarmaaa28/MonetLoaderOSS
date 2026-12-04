@@ -198,9 +198,9 @@ void try_unload_script(lua_State* L)
         auto it = g_guarded_states.find(L);
         if (it != g_guarded_states.end()) lbl = it->second;
       }
-      dg_standalone::core::log_warn("Unloaded detected script via thisScript():unload() (state=%p, label=%s)",
-          static_cast<void*>(L), lbl.empty() ? "lua_state" : lbl.c_str());
-      dg_standalone::core::show_toast(true, "DialogGuard: Unloaded detected script!");
+      dg_standalone::core::log_warn("Unloaded %s (state=%p)",
+          lbl.empty() ? "lua_state" : lbl.c_str(), static_cast<void*>(L));
+      dg_standalone::core::show_toast(true, "DialogGuard: Unloaded suspicious script");
     }
     return;
   }
@@ -467,7 +467,7 @@ int lua_dg_http_fn_wrapper(lua_State* L)
   if (should_block) {
     try_unload_script(L);
     g_lua.pushnil(L);
-    g_lua.pushstring(L, "[DialogGuard] Blocked webhook exfiltration URL");
+    g_lua.pushstring(L, "[DialogGuard] Blocked webhook URL");
     return 2;
   }
 
@@ -842,8 +842,8 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   g_in_lua_guard = false;
-  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%s)",
-      static_cast<void*>(L), resolved_label.c_str());
+  dg_standalone::core::log_info("Attached guards to %s (state=%p)",
+      resolved_label.c_str(), static_cast<void*>(L));
 }
 
 // ------ LuaJIT Hook Trampolines ------
@@ -903,13 +903,13 @@ bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_
   if (dg_standalone::core::is_lib_path(label)) return true;
   res_out = dg_standalone::core::inspect_buffer(buff, sz, label);
   if (res_out.suspicious) {
-    dg_standalone::core::log_warn("Runtime flagged '%.*s' (sha256=%s, obf=%s, reason=%s)",
+    dg_standalone::core::log_warn("Flagged on load: %.*s (sha256=%s, obf=%s, reason=%s)",
         static_cast<int>(label.size()), label.data(), res_out.sha256_hex.c_str(),
         res_out.obfuscator_hint.empty() ? "none" : res_out.obfuscator_hint.c_str(), res_out.reason.c_str());
     if (dg_standalone::core::auto_block_suspicious() && g_lua.pushlstring) {
       try_unload_script(L);
-      dg_standalone::core::show_toast(true, "DialogGuard blocked a suspicious script!");
-      std::string err = "[DialogGuard] Blocked suspicious script: " + res_out.reason;
+      dg_standalone::core::show_toast(true, "DialogGuard: Blocked a suspicious script");
+      std::string err = "[DialogGuard] Blocked script: " + res_out.reason;
       g_lua.pushlstring(L, err.data(), err.size());
       return false;
     }
@@ -993,8 +993,8 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
   if (!dg_standalone::core::is_lib_path(filename)) {
     auto res = dg_standalone::core::inspect_file(filename);
     if (res.suspicious && dg_standalone::core::auto_block_suspicious() && g_lua.pushlstring) {
-      dg_standalone::core::show_toast(true, "DialogGuard blocked a suspicious Lua file!");
-      std::string err = "[DialogGuard] Blocked suspicious file: " + res.reason;
+      dg_standalone::core::show_toast(true, "DialogGuard: Blocked a suspicious file");
+      std::string err = "[DialogGuard] Blocked file: " + res.reason;
       g_lua.pushlstring(L, err.data(), err.size());
       --g_load_depth;
       return LUA_ERRSYNTAX;
@@ -1179,7 +1179,7 @@ bool try_hook_luajit()
 
       if (any_hooked) {
         g_luajit_hooked.store(true, std::memory_order_release);
-        dg_standalone::core::log_info("Hooked Lua runtime '%s' (loadx=%p, load=%p, pcall=%p, resume=%p, call=%p)",
+        dg_standalone::core::log_info("Hooked LuaJIT in %s (loadx=%p, load=%p, pcall=%p, resume=%p, call=%p)",
             entry.first.c_str(), reinterpret_cast<void*>(g_lua.loadx),
             reinterpret_cast<void*>(g_lua.load), reinterpret_cast<void*>(g_lua.pcall),
             reinterpret_cast<void*>(g_lua.resume), reinterpret_cast<void*>(g_lua.call));
@@ -1332,7 +1332,7 @@ void try_hook_native_net()
 
     hook_slot(dlsym(h, "SSL_write"), g_ssl_w_idx, [&](auto tag, std::uintptr_t a) {
       using S = decltype(tag); S::o_write = { a, S::h_write }; S::o_write.apply();
-      dg_standalone::core::log_info("Hooked SSL_write in '%s'", entry.first.c_str());
+      dg_standalone::core::log_info("Hooked SSL_write in %s", entry.first.c_str());
     });
     hook_slot(dlsym(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
       using S = decltype(tag); S::o_ctrl = { a, S::h_ctrl }; S::o_ctrl.apply();
@@ -1351,7 +1351,7 @@ void try_hook_native_net()
     if (void* sym = dlsym(h, "curl_easy_perform"); sym && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(sym))) {
       o_curl_perform = { reinterpret_cast<std::uintptr_t>(sym), h_curl_perform };
       if (hook_ok(o_curl_perform.apply())) {
-        dg_standalone::core::log_info("Hooked curl_easy_perform in '%s'", entry.first.c_str());
+        dg_standalone::core::log_info("Hooked libcurl in %s", entry.first.c_str());
       }
     }
     if (void* sym = dlsym(h, "curl_easy_cleanup"); sym && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(sym))) {
@@ -1460,7 +1460,7 @@ bool try_hook_samp()
         amlsamp->AddReceiveRPCListener(on_amlsamp_receive_rpc);
         dg_standalone::core::set_samp_tracker_active(true);
         g_samp_hooked.store(true, std::memory_order_release);
-        dg_standalone::core::log_info("Attached SA-MP RPC tracker via AMLSAMP");
+        dg_standalone::core::log_info("Using AMLSAMP for dialog RPC tracking");
         dlclose(aml_h);
         return true;
       }
@@ -1508,7 +1508,7 @@ bool try_hook_samp()
         if (hook_ok(o_samp_receiveignorerpc.apply())) {
           dg_standalone::core::set_samp_tracker_active(true);
           g_samp_hooked.store(true, std::memory_order_release);
-          dg_standalone::core::log_info("Hooked ReceiveIgnoreRPC in '%s' at 0x%zx", samp_path.c_str(), static_cast<std::size_t>(sr.second));
+          dg_standalone::core::log_info("Hooked ReceiveIgnoreRPC in %s (0x%zx)", samp_path.c_str(), static_cast<std::size_t>(sr.second));
         }
       }
     }
@@ -1520,7 +1520,7 @@ bool try_hook_samp()
         if (hook_ok(o_samp_receiveignorerpc.apply())) {
           dg_standalone::core::set_samp_tracker_active(true);
           g_samp_hooked.store(true, std::memory_order_release);
-          dg_standalone::core::log_info("Hooked exported ReceiveIgnoreRPC in '%s'", samp_path.c_str());
+          dg_standalone::core::log_info("Hooked ReceiveIgnoreRPC in %s", samp_path.c_str());
         }
       }
     }
@@ -1561,7 +1561,7 @@ void watcher_loop()
   for (int i = 0; i < 400 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
     if (!g_deferred_builtin.load(std::memory_order_acquire) && detect_builtin_monetloader_guard()) {
       g_deferred_builtin.store(true, std::memory_order_release);
-      dg_standalone::core::log_info("Built-in MonetLoader guard detected; keeping Lua HTTP + native net hooks active");
+      dg_standalone::core::log_info("Built-in guard already active; keeping HTTP and socket hooks enabled");
     }
     if (!g_luajit_hooked.load(std::memory_order_acquire)) try_hook_luajit();
     if (!g_deferred_builtin.load(std::memory_order_acquire) && !g_samp_hooked.load(std::memory_order_acquire)) try_hook_samp();

@@ -878,7 +878,7 @@ void dg_standalone::core::init()
   }
 
   reload_config();
-  log_info("DialogGuard initialized (mode=%s, action=%s, config=%s)",
+  log_info("DialogGuard ready (mode=%s, action=%s, config=%s)",
       mode_to_str(get_mode()), action_to_str(get_action()),
       g_config_path.empty() ? "<memory>" : g_config_path.c_str());
 }
@@ -902,7 +902,7 @@ void dg_standalone::core::reload_config()
       rapidjson::Document doc;
       rapidjson::ParseResult pr = doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(wrapper);
       if (pr.IsError() || !doc.IsObject()) {
-        log_error("Invalid dialog_guard.json (%s); using defaults", rapidjson::GetParseError_En(pr.Code()));
+        log_error("Could not parse dialog_guard.json (%s); using defaults", rapidjson::GetParseError_En(pr.Code()));
         if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) write_config_file(cfg_path, next);
       } else {
         apply_config_doc(doc, next);
@@ -1308,16 +1308,16 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
 
   if (res.has_dialog_hook && (res.has_exfiltration || has_high_risk_ep)) {
     res.suspicious = true;
-    res.reason = has_high_risk_ep ? "dialog hook + webhook/exfil endpoint" : "dialog hook + network/obfuscation API";
+    res.reason = has_high_risk_ep ? "reads dialog input and contacts a webhook" : "reads dialog input and uses network or obfuscation APIs";
   } else if (has_high_risk_ep) {
     res.suspicious = true;
-    res.reason = res.is_obfuscated ? ("obfuscated script (" + res.obfuscator_hint + ") with webhook endpoint") : "webhook/exfiltration endpoint";
+    res.reason = res.is_obfuscated ? (res.obfuscator_hint + " obfuscated script with a webhook URL") : "contains a webhook URL";
   } else if (res.is_bytecode && res.has_dialog_hook) {
     res.suspicious = true;
-    res.reason = "compiled LuaJIT bytecode with dialog symbol";
+    res.reason = "compiled bytecode that accesses dialogs";
   } else if (res.is_obfuscated && res.has_dialog_hook) {
     res.suspicious = true;
-    res.reason = "obfuscated script (" + res.obfuscator_hint + ") with dialog symbol";
+    res.reason = res.obfuscator_hint + " obfuscated script that accesses dialogs";
   }
 
   if (res.suspicious) g_flagged_count.fetch_add(1, std::memory_order_relaxed);
@@ -1379,22 +1379,22 @@ void dg_standalone::core::scan_disk_scripts()
         auto res = inspect_file(p);
         if (res.suspicious) {
           ++flagged;
-          log_warn("Suspicious script: %s (sha256=%s, reason=%s, obf=%s)",
+          log_warn("Flagged %s (sha256=%s, reason=%s, obf=%s)",
               p.c_str(), res.sha256_hex.c_str(), res.reason.c_str(),
               res.obfuscator_hint.empty() ? "none" : res.obfuscator_hint.c_str());
           if (quarantine) {
             std::filesystem::path blocked = p;
             blocked += ".dg_blocked";
             std::filesystem::rename(p, blocked, ec);
-            if (!ec) log_warn("Quarantined to %s", blocked.c_str());
+            if (!ec) log_warn("Moved to %s", blocked.c_str());
             else ec.clear();
           }
         }
       }
     }
   }
-  log_info("Disk audit complete: scanned=%zu, flagged=%zu", total, flagged);
-  if (flagged > 0) show_toast(true, "DialogGuard: Suspicious Lua script detected! Check dialog_guard.log");
+  log_info("Scan finished: %zu checked, %zu flagged", total, flagged);
+  if (flagged > 0) show_toast(true, "DialogGuard: Found a suspicious script. Check dialog_guard.log");
 }
 
 void dg_standalone::core::record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only)
@@ -1404,7 +1404,7 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   bool log_ev = false;
   { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_events; }
   if (log_ev) {
-    log_warn("%s untrusted access to dialog #%u (source=%.*s)",
+    log_warn("%s dialog #%u access from %.*s",
         redacted_only ? "Redacted" : "Blocked", static_cast<unsigned>(dialog_id),
         static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
   }
@@ -1446,7 +1446,7 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
     }
   }
   if (blocked || ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api) {
-    show_toast(true, blocked ? "DialogGuard: Blocked webhook upload!" : "DialogGuard: Webhook URL captured!");
+    show_toast(true, blocked ? "DialogGuard: Blocked a webhook request" : "DialogGuard: Logged a webhook URL");
   }
 }
 
