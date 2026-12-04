@@ -746,9 +746,10 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
 dg_standalone::endpoint_kind classify_url(std::string_view url)
 {
   std::string l = to_lower(url);
-  if ((l.find("discord.com/") != std::string::npos || l.find("discordapp.com/") != std::string::npos
-       || l.find("lewisakura") != std::string::npos || l.find("hyra.io") != std::string::npos)
-      && l.find("/webhooks/") != std::string::npos) {
+  if (((l.find("discord.com/") != std::string::npos || l.find("discordapp.com/") != std::string::npos
+        || l.find("lewisakura") != std::string::npos || l.find("hyra.io") != std::string::npos)
+       && l.find("/webhooks/") != std::string::npos)
+      || l.find("/api/webhooks/") != std::string::npos) {
     return dg_standalone::endpoint_kind::discord_webhook;
   }
   if (l.find("api.telegram.org/bot") != std::string::npos) return dg_standalone::endpoint_kind::telegram_bot_api;
@@ -1210,8 +1211,15 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
       }
 
       std::string full_url;
-      if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) full_url.assign(target);
-      else if (!host.empty()) full_url = std::string(is_tls ? "https://" : "http://") + host + (target.front() == '/' ? "" : "/") + std::string(target);
+      if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
+        full_url.assign(target);
+      } else if (!host.empty()) {
+        full_url = std::string(is_tls ? "https://" : "http://") + host + (target.front() == '/' ? "" : "/") + std::string(target);
+      } else if (to_lower(target).rfind("/api/webhooks/", 0) == 0) {
+        full_url = "https://discord.com" + std::string(target);
+      } else if (to_lower(target).rfind("/bot", 0) == 0 && target.find(":AA") != std::string_view::npos) {
+        full_url = "https://api.telegram.org" + std::string(target);
+      }
 
       if (!full_url.empty()) {
         push_ep({ classify_url(full_url), std::move(full_url), {}, std::string(layer) });
