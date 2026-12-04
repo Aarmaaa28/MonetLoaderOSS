@@ -99,6 +99,10 @@ struct {
 
 std::mutex g_states_mutex;
 std::unordered_map<lua_State*, std::string> g_guarded_states;
+std::unordered_map<std::string, lua_State*> g_script_states;
+std::unordered_set<lua_State*> g_pending_unload_states;
+std::unordered_set<lua_State*> g_unloaded_states;
+std::atomic<bool> g_has_pending_unloads { false };
 std::atomic<lua_State*> g_last_guarded_state { nullptr };
 thread_local int g_load_depth = 0;
 thread_local bool g_in_lua_guard = false;
@@ -120,6 +124,77 @@ std::string get_state_label(lua_State* L)
 }
 
 int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
+
+void try_unload_script(lua_State* L)
+{
+  if (!L || !has_lua_wrap_api() || !dg_standalone::core::auto_unload_suspicious() || g_in_lua_guard) return;
+
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    if (g_unloaded_states.count(L) > 0) return;
+  }
+
+  g_in_lua_guard = true;
+  if (g_lua.checkstack) g_lua.checkstack(L, 6);
+  int saved_top = g_lua.gettop(L);
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  bool has_this_script = (g_lua.type(L, -1) == LUA_TFUNCTION);
+
+  if (has_this_script) {
+    bool queued = false;
+    if (call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
+      int info_idx = g_lua.gettop(L);
+      g_lua.getfield(L, info_idx, "unload");
+      if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+        g_lua.pushvalue(L, info_idx);
+        if (call_orig_pcall(L, 1, 0, 0) == LUA_OK) queued = true;
+      }
+    }
+    g_lua.settop(L, saved_top);
+    g_in_lua_guard = false;
+    if (queued) {
+      std::string lbl;
+      {
+        std::lock_guard<std::mutex> lock(g_states_mutex);
+        g_unloaded_states.insert(L);
+        g_pending_unload_states.erase(L);
+        g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
+        auto it = g_guarded_states.find(L);
+        if (it != g_guarded_states.end()) lbl = it->second;
+      }
+      dg_standalone::core::log_warn("Unloaded detected script via thisScript():unload() (state=%p, label=%s)",
+          static_cast<void*>(L), lbl.empty() ? "lua_state" : lbl.c_str());
+      dg_standalone::core::show_toast(true, "DialogGuard: Unloaded detected script!");
+    }
+    return;
+  }
+
+  g_lua.settop(L, saved_top);
+  g_in_lua_guard = false;
+
+  // effil worker state has no thisScript(); queue unload for parent script state
+  std::lock_guard<std::mutex> lock(g_states_mutex);
+  auto lit = g_guarded_states.find(L);
+  if (lit != g_guarded_states.end()) {
+    auto sit = g_script_states.find(lit->second);
+    if (sit != g_script_states.end() && sit->second && sit->second != L && g_unloaded_states.count(sit->second) == 0) {
+      g_pending_unload_states.insert(sit->second);
+      g_has_pending_unloads.store(true, std::memory_order_release);
+    }
+  }
+}
+
+void flush_pending_unload(lua_State* L)
+{
+  if (!L || !g_has_pending_unloads.load(std::memory_order_acquire) || g_in_lua_guard) return;
+  bool hit = false;
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    hit = g_pending_unload_states.erase(L) > 0;
+    g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
+  }
+  if (hit) try_unload_script(L);
+}
 
 // ------ Lua Runtime Wrappers (Dialog + HTTP + Socket) ------
 
@@ -336,6 +411,7 @@ int lua_dg_http_fn_wrapper(lua_State* L)
   }
 
   if (should_block) {
+    try_unload_script(L);
     g_lua.pushnil(L);
     g_lua.pushstring(L, "[DialogGuard] Blocked webhook exfiltration URL");
     return 2;
@@ -463,6 +539,7 @@ int lua_dg_sock_send_wrapper(lua_State* L)
     size_t len = 0;
     const char* data = g_lua.tolstring(L, 2, &len);
     if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L))) {
+      try_unload_script(L);
       g_lua.pushnil(L);
       g_lua.pushstring(L, "closed");
       return 2;
@@ -626,6 +703,27 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   if (g_lua.checkstack) g_lua.checkstack(L, 8);
   int saved_top = g_lua.gettop(L);
+  std::string resolved_label(label);
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  bool has_this_script = (g_lua.type(L, -1) == LUA_TFUNCTION);
+  if (has_this_script && call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
+    int info_idx = g_lua.gettop(L);
+    g_lua.getfield(L, info_idx, "path");
+    if (g_lua.type(L, -1) == LUA_TSTRING) {
+      size_t plen = 0;
+      const char* ps = g_lua.tolstring(L, -1, &plen);
+      if (ps && plen > 0) resolved_label.assign(ps, plen);
+    }
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    g_guarded_states[L] = resolved_label;
+    g_script_states[resolved_label] = L;
+    g_script_states["@" + resolved_label] = L;
+  }
+  g_lua.settop(L, saved_top);
+  if (dg_standalone::core::is_lib_path(resolved_label) || dg_standalone::core::is_chunk_trusted(resolved_label, "")) {
+    g_in_lua_guard = false;
+    return;
+  }
   auto wrap_global = [&](const char* name, lua_CFunction fn) {
     g_lua.getfield(L, LUA_GLOBALSINDEX, name);
     if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != fn)) {
@@ -682,11 +780,36 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   g_in_lua_guard = false;
-  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%.*s)",
-      static_cast<void*>(L), static_cast<int>(label.size()), label.data());
+  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%s)",
+      static_cast<void*>(L), resolved_label.c_str());
 }
 
 // ------ LuaJIT Hook Trampolines ------
+
+std::string resolve_chunk_label(const char* chunkname, const char* buff, size_t sz)
+{
+  if (chunkname && *chunkname) return std::string(chunkname);
+  const auto* p = reinterpret_cast<const unsigned char*>(buff);
+  if (p && sz >= 6 && p[0] == 0x1B && p[1] == 'L' && p[2] == 'J' && (p[3] == 1 || p[3] == 2)) {
+    std::size_t pos = 4;
+    std::uint32_t flags = 0, name_len = 0;
+    auto read_uleb = [&](std::uint32_t& v) {
+      v = 0;
+      int shift = 0;
+      while (pos < sz && shift < 35) {
+        std::uint8_t b = p[pos++];
+        v |= static_cast<std::uint32_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) return true;
+        shift += 7;
+      }
+      return false;
+    };
+    if (read_uleb(flags) && (flags & 0x02u) == 0 && read_uleb(name_len) && name_len > 0 && pos + name_len <= sz) {
+      return std::string(reinterpret_cast<const char*>(p + pos), name_len);
+    }
+  }
+  return "<buffer>";
+}
 
 struct memory_reader_ctx { const char* data; size_t size; bool done; };
 const char* memory_lua_reader(lua_State*, void* ud, size_t* size)
@@ -722,6 +845,7 @@ bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_
         static_cast<int>(label.size()), label.data(), res_out.sha256_hex.c_str(),
         res_out.obfuscator_hint.empty() ? "none" : res_out.obfuscator_hint.c_str(), res_out.reason.c_str());
     if (dg_standalone::core::auto_block_suspicious() && g_lua.pushlstring) {
+      try_unload_script(L);
       dg_standalone::core::show_toast(true, "DialogGuard blocked a suspicious script!");
       std::string err = "[DialogGuard] Blocked suspicious script: " + res_out.reason;
       g_lua.pushlstring(L, err.data(), err.size());
@@ -736,8 +860,8 @@ int h_lua_loadx(lua_State* L, lua_Reader reader, void* data, const char* chunkna
 {
   if (g_load_depth > 0 || !reader) return o_lua_loadx(L, reader, data, chunkname, mode);
   ++g_load_depth;
-  std::string_view label = chunkname ? std::string_view(chunkname) : std::string_view("<buffer>");
   std::string raw = drain_lua_reader(L, reader, data);
+  std::string label = resolve_chunk_label(chunkname, raw.data(), raw.size());
   dg_standalone::inspection_result res;
   if (!check_runtime_chunk(L, raw.data(), raw.size(), label, res)) { --g_load_depth; return LUA_ERRSYNTAX; }
   memory_reader_ctx ctx { raw.data(), raw.size(), false };
@@ -754,8 +878,8 @@ int h_lua_load(lua_State* L, lua_Reader reader, void* data, const char* chunknam
 {
   if (g_load_depth > 0 || !reader) return o_lua_load(L, reader, data, chunkname);
   ++g_load_depth;
-  std::string_view label = chunkname ? std::string_view(chunkname) : std::string_view("<buffer>");
   std::string raw = drain_lua_reader(L, reader, data);
+  std::string label = resolve_chunk_label(chunkname, raw.data(), raw.size());
   dg_standalone::inspection_result res;
   if (!check_runtime_chunk(L, raw.data(), raw.size(), label, res)) { --g_load_depth; return LUA_ERRSYNTAX; }
   memory_reader_ctx ctx { raw.data(), raw.size(), false };
@@ -772,7 +896,7 @@ int h_luaL_loadbufferx(lua_State* L, const char* buff, size_t sz, const char* na
 {
   if (g_load_depth > 0) return o_luaL_loadbufferx(L, buff, sz, name, mode);
   ++g_load_depth;
-  std::string_view label = name ? std::string_view(name) : std::string_view("<buffer>");
+  std::string label = resolve_chunk_label(name, buff, sz);
   dg_standalone::inspection_result res;
   if (!check_runtime_chunk(L, buff, sz, label, res)) { --g_load_depth; return LUA_ERRSYNTAX; }
   int st = o_luaL_loadbufferx(L, buff, sz, name, mode);
@@ -788,7 +912,7 @@ int h_luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* nam
 {
   if (g_load_depth > 0) return o_luaL_loadbuffer(L, buff, sz, name);
   ++g_load_depth;
-  std::string_view label = name ? std::string_view(name) : std::string_view("<buffer>");
+  std::string label = resolve_chunk_label(name, buff, sz);
   dg_standalone::inspection_result res;
   if (!check_runtime_chunk(L, buff, sz, label, res)) { --g_load_depth; return LUA_ERRSYNTAX; }
   int st = o_luaL_loadbuffer(L, buff, sz, name);
@@ -831,6 +955,7 @@ int h_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc)
   if (!g_in_lua_guard && L && L != g_last_guarded_state.load(std::memory_order_relaxed)) {
     install_lua_state_guards(L, "lua_pcall");
   }
+  flush_pending_unload(L);
   return o_lua_pcall(L, nargs, nresults, errfunc);
 }
 
@@ -840,6 +965,7 @@ int h_lua_resume(lua_State* L, int narg)
   if (!g_in_lua_guard && L && L != g_last_guarded_state.load(std::memory_order_relaxed)) {
     install_lua_state_guards(L, "lua_resume");
   }
+  flush_pending_unload(L);
   return o_lua_resume(L, narg);
 }
 
@@ -849,6 +975,7 @@ void h_lua_call(lua_State* L, int nargs, int nresults)
   if (!g_in_lua_guard && L && L != g_last_guarded_state.load(std::memory_order_relaxed)) {
     install_lua_state_guards(L, "lua_call");
   }
+  flush_pending_unload(L);
   o_lua_call(L, nargs, nresults);
 }
 
@@ -856,7 +983,16 @@ monethook::hook<void(lua_State*)> o_lua_close;
 void h_lua_close(lua_State* L)
 {
   if (g_last_guarded_state.load(std::memory_order_relaxed) == L) g_last_guarded_state.store(nullptr, std::memory_order_relaxed);
-  { std::lock_guard<std::mutex> lock(g_states_mutex); g_guarded_states.erase(L); }
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    g_guarded_states.erase(L);
+    g_pending_unload_states.erase(L);
+    g_unloaded_states.erase(L);
+    g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
+    for (auto it = g_script_states.begin(); it != g_script_states.end();) {
+      it = (it->second == L) ? g_script_states.erase(it) : std::next(it);
+    }
+  }
   o_lua_close(L);
 }
 

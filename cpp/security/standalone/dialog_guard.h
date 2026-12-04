@@ -60,6 +60,7 @@ struct guard_config {
   bool log_blocked_events { true };
   bool scan_suspicious_scripts { true };
   bool auto_block_suspicious { false };
+  bool auto_unload_suspicious { true };
   bool quarantine_suspicious_scripts { false };
   bool capture_webhooks { true };
   bool block_webhook_exfil { true };
@@ -102,6 +103,7 @@ bool hook_luajit_runtime();
 bool hook_samp_runtime();
 bool hook_native_net();
 bool auto_block_suspicious();
+bool auto_unload_suspicious();
 
 void set_samp_tracker_active(bool active);
 bool is_samp_tracker_active();

@@ -173,6 +173,7 @@ void write_config_file(const std::filesystem::path& path, const dg_standalone::g
   doc.AddMember("log_blocked_events", cfg.log_blocked_events, alloc);
   doc.AddMember("scan_suspicious_scripts", cfg.scan_suspicious_scripts, alloc);
   doc.AddMember("auto_block_suspicious", cfg.auto_block_suspicious, alloc);
+  doc.AddMember("auto_unload_suspicious", cfg.auto_unload_suspicious, alloc);
   doc.AddMember("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts, alloc);
   doc.AddMember("capture_webhooks", cfg.capture_webhooks, alloc);
   doc.AddMember("block_webhook_exfil", cfg.block_webhook_exfil, alloc);
@@ -231,6 +232,7 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
   read_bool("log_blocked_events", cfg.log_blocked_events);
   read_bool("scan_suspicious_scripts", cfg.scan_suspicious_scripts);
   read_bool("auto_block_suspicious", cfg.auto_block_suspicious);
+  read_bool("auto_unload_suspicious", cfg.auto_unload_suspicious);
   read_bool("quarantine_suspicious_scripts", cfg.quarantine_suspicious_scripts);
   read_bool("capture_webhooks", cfg.capture_webhooks);
   read_bool("block_webhook_exfil", cfg.block_webhook_exfil);
@@ -919,6 +921,7 @@ bool dg_standalone::core::hook_luajit_runtime() { std::lock_guard<std::mutex> l(
 bool dg_standalone::core::hook_samp_runtime() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_samp_runtime; }
 bool dg_standalone::core::hook_native_net() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_native_net; }
 bool dg_standalone::core::auto_block_suspicious() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.auto_block_suspicious; }
+bool dg_standalone::core::auto_unload_suspicious() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.auto_unload_suspicious; }
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
 bool dg_standalone::core::is_samp_tracker_active() { return g_samp_tracker_active.load(std::memory_order_acquire); }
