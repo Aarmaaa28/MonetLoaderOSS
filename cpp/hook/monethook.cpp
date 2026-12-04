@@ -53,7 +53,7 @@ void monethook::detail::write_code(void* dest, const void* src, std::size_t size
 {
   protect_memory(dest, size, PROT_READ | PROT_WRITE | PROT_EXEC);
   std::memcpy(dest, src, size);
-  // protect_memory(start, size, PROT_READ | PROT_EXEC);
+  clear_cache(dest, size);
 }
 
 void monethook::detail::write_got(void* dest, const void* src, std::size_t size)

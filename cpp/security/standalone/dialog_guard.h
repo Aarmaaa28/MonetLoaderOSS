@@ -113,6 +113,8 @@ void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::stri
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
 bool should_protect_active_dialog();
+std::int16_t get_active_dialog_id();
+bool is_samp_tracker_active();
 bool is_dialog_window_hot();
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);

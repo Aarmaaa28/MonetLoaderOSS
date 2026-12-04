@@ -116,8 +116,10 @@ bool is_high_signal(std::string_view lower)
 {
   return contains_any(lower, {
       "http://", "https://", "discord.com", "discordapp.com", "api.telegram.org",
-      "/api/webhooks", "hooks.slack.com", "webhook.site", "onsendrpc",
-      "onsenddialogresponse", "samphasdialogrespond", "sendmessage"
+      "/api/webhooks", "hooks.slack.com", "webhook.site", "webhook", "onsendrpc",
+      "onsenddialogresponse", "samphasdialogrespond", "sampget", "sampsend",
+      "sendmessage", "asynchttprequest", "socket.http", "ssl.https", "requests",
+      "workers.dev", "supabase.co", "lewisakura.moe", "hyra.io"
   });
 }
 
@@ -574,23 +576,21 @@ std::string fold_concats(std::string_view in)
   return out;
 }
 
-std::string decode_b64_or_hex(std::string_view tok, bool is_hex)
+std::string decode_b64_or_hex_raw(std::string_view tok, bool is_hex)
 {
   if (is_hex) {
-    if (tok.size() < 16 || (tok.size() % 2) != 0 || tok.size() > 4096) return {};
+    if (tok.size() < 16 || (tok.size() % 2) != 0 || tok.size() > 65536) return {};
     std::string out;
     out.reserve(tok.size() / 2);
     for (std::size_t i = 0; i < tok.size(); i += 2) {
       int a = hex_val(tok[i]), b = hex_val(tok[i + 1]);
       if (a < 0 || b < 0) return {};
-      unsigned char ch = static_cast<unsigned char>((a << 4) | b);
-      if ((ch < 0x20 || ch > 0x7e) && ch != '\n' && ch != '\r' && ch != '\t') return {};
-      out.push_back(static_cast<char>(ch));
+      out.push_back(static_cast<char>(static_cast<unsigned char>((a << 4) | b)));
     }
     return out;
   }
 
-  if (tok.size() < 12 || tok.size() > 8192) return {};
+  if (tok.size() < 12 || tok.size() > 65536) return {};
   static const std::array<int, 256> kDec = []() {
     std::array<int, 256> t {};
     t.fill(-1);
@@ -602,6 +602,7 @@ std::string decode_b64_or_hex(std::string_view tok, bool is_hex)
     return t;
   }();
   std::string out;
+  out.reserve((tok.size() * 3) / 4);
   int val = 0, valb = -8;
   for (unsigned char c : tok) {
     if (c == '=') break;
@@ -610,13 +611,26 @@ std::string decode_b64_or_hex(std::string_view tok, bool is_hex)
     val = (val << 6) + d;
     valb += 6;
     if (valb >= 0) {
-      unsigned char ch = static_cast<unsigned char>((val >> valb) & 0xff);
-      if ((ch < 0x20 || ch > 0x7e) && ch != '\n' && ch != '\r' && ch != '\t') return {};
-      out.push_back(static_cast<char>(ch));
+      out.push_back(static_cast<char>(static_cast<unsigned char>((val >> valb) & 0xff)));
       valb -= 8;
     }
   }
   return out.size() >= 6 ? out : std::string {};
+}
+
+bool is_printable_text(std::string_view s)
+{
+  for (unsigned char ch : s) {
+    if ((ch < 0x20 || ch > 0x7e) && ch != '\n' && ch != '\r' && ch != '\t') return false;
+  }
+  return !s.empty();
+}
+
+std::string decode_b64_or_hex(std::string_view tok, bool is_hex)
+{
+  std::string raw = decode_b64_or_hex_raw(tok, is_hex);
+  if (raw.empty() || !is_printable_text(raw)) return {};
+  return raw;
 }
 
 std::string decode_byte_list(std::string_view body, bool* all_printable_out)
@@ -642,27 +656,36 @@ std::string decode_byte_list(std::string_view body, bool* all_printable_out)
     pos = comma + 1;
   }
   if (all_printable_out) *all_printable_out = printable;
-  if (out.size() < 4 || (!printable && out.size() < 16)) return {};
+  if (out.size() < 4 || (!printable && out.size() < 12)) return {};
   return out;
 }
 
 void try_xor_bruteforce(std::string_view blob, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
 {
-  if (blob.size() < 16 || blob.size() > 2048) return;
+  if (blob.size() < 10 || blob.size() > 4096) return;
   for (int key = 1; key <= 255; ++key) {
-    std::string cand;
-    cand.reserve(blob.size());
-    bool ok = true;
+    std::string cand_xor, cand_sub;
+    cand_xor.reserve(blob.size());
+    cand_sub.reserve(blob.size());
+    bool ok_xor = true, ok_sub = true;
     for (unsigned char c : blob) {
-      unsigned char d = static_cast<unsigned char>(c ^ key);
-      if ((d < 0x20 || d > 0x7e) && d != '\n' && d != '\r' && d != '\t') {
-        ok = false;
-        break;
+      if (ok_xor) {
+        unsigned char d = static_cast<unsigned char>(c ^ key);
+        if ((d < 0x20 || d > 0x7e) && d != '\n' && d != '\r' && d != '\t') ok_xor = false;
+        else cand_xor.push_back(static_cast<char>(d));
       }
-      cand.push_back(static_cast<char>(d));
+      if (ok_sub) {
+        unsigned char d = static_cast<unsigned char>((c - key) & 0xff);
+        if ((d < 0x20 || d > 0x7e) && d != '\n' && d != '\r' && d != '\t') ok_sub = false;
+        else cand_sub.push_back(static_cast<char>(d));
+      }
+      if (!ok_xor && !ok_sub) break;
     }
-    if (ok && is_high_signal(to_lower(cand)) && seen.insert(cand).second) {
-      out.push_back(std::move(cand));
+    if (ok_xor && is_high_signal(to_lower(cand_xor)) && seen.insert(cand_xor).second) {
+      out.push_back(std::move(cand_xor));
+    }
+    if (ok_sub && is_high_signal(to_lower(cand_sub)) && seen.insert(cand_sub).second) {
+      out.push_back(std::move(cand_sub));
     }
   }
 }
@@ -774,13 +797,28 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     if (s.size() >= 6 && seen.insert(s).second) layers.push_back(std::move(s));
   };
 
+  auto decode_raw_blob = [&](const std::string& raw_blob) {
+    if (raw_blob.empty()) return;
+    if (is_printable_text(raw_blob)) {
+      add_layer(raw_blob);
+      return;
+    }
+    const auto* rp = reinterpret_cast<const unsigned char*>(raw_blob.data());
+    if ((raw_blob.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
+        || (raw_blob.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
+      extract_luajit_bytecode_strings(rp, raw_blob.size(), layers, seen);
+    } else {
+      try_xor_bruteforce(raw_blob, layers, seen);
+    }
+  };
+
   auto scan_quoted = [&](std::string_view text) {
     for (std::size_t i = 0; i < text.size() && layers.size() < 256; ++i) {
       if (text[i] == '"' || text[i] == '\'') {
         char q = text[i];
         std::string lit;
         std::size_t j = i + 1;
-        while (j < text.size() && text[j] != q && lit.size() < 8192) {
+        while (j < text.size() && text[j] != q && lit.size() < 65536) {
           if (text[j] == '\\' && j + 1 < text.size()) {
             lit.push_back(text[j + 1]);
             j += 2;
@@ -789,18 +827,24 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
           }
         }
         if (j < text.size() && text[j] == q) {
-          if (lit.size() >= 12) {
-            if (auto b64 = decode_b64_or_hex(lit, false); !b64.empty()) add_layer(std::move(b64));
-            if (auto hx = decode_b64_or_hex(lit, true); !hx.empty()) add_layer(std::move(hx));
+          if (lit.size() >= 10) {
+            decode_raw_blob(decode_b64_or_hex_raw(lit, false));
+            decode_raw_blob(decode_b64_or_hex_raw(lit, true));
             std::string rev(lit.rbegin(), lit.rend());
             if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
             try_xor_bruteforce(lit, layers, seen);
           }
-          if (j - i > 12 && j - i < 8192) {
+          if (j - i > 10 && j - i < 16384) {
             std::string_view raw_slice = text.substr(i + 1, j - i - 1);
             if (raw_slice.find('\\') != std::string_view::npos) {
               std::string raw_lit = unescape_lua_raw(raw_slice);
-              if (raw_lit.size() >= 16) try_xor_bruteforce(raw_lit, layers, seen);
+              const auto* rp = reinterpret_cast<const unsigned char*>(raw_lit.data());
+              if ((raw_lit.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
+                  || (raw_lit.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
+                extract_luajit_bytecode_strings(rp, raw_lit.size(), layers, seen);
+              } else if (raw_lit.size() >= 10) {
+                try_xor_bruteforce(raw_lit, layers, seen);
+              }
             }
           }
         }
@@ -809,13 +853,49 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     }
   };
 
+  auto fold_string_char = [&](std::string_view src) -> std::string {
+    std::string low = to_lower(src);
+    if (low.find("string.char") == std::string::npos) return std::string(src);
+    std::string out;
+    out.reserve(src.size());
+    std::size_t pos = 0;
+    while (pos < src.size()) {
+      std::size_t hit = low.find("string.char", pos);
+      if (hit == std::string::npos) {
+        out.append(src.substr(pos));
+        break;
+      }
+      out.append(src.substr(pos, hit - pos));
+      std::size_t p = hit + 11;
+      while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+      if (p < src.size() && src[p] == '(') {
+        std::size_t close = src.find(')', p + 1);
+        if (close != std::string::npos && close - p < 8192) {
+          bool printable = true;
+          std::string dec = decode_byte_list(src.substr(p + 1, close - p - 1), &printable);
+          if (!dec.empty() && printable && dec.find('"') == std::string::npos && dec.find('\n') == std::string::npos && dec.find('\r') == std::string::npos) {
+            out.push_back('"');
+            out += dec;
+            out.push_back('"');
+            pos = close + 1;
+            continue;
+          }
+        }
+      }
+      out.append(src.substr(hit, 11));
+      pos = hit + 11;
+    }
+    return out;
+  };
+
   auto run_pass = [&](std::string_view src) {
     scan_quoted(src);
 
     std::string unesc = unescape_lua(src);
     if (unesc != src) add_layer(unesc);
 
-    std::string folded = fold_concats(unesc);
+    std::string char_folded = fold_string_char(unesc);
+    std::string folded = fold_concats(char_folded);
     if (folded != unesc) {
       folded = unescape_lua(folded);
       add_layer(folded);
@@ -825,14 +905,20 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     for (std::size_t i = 0; i < folded.size() && layers.size() < 256; ++i) {
       if (folded[i] == '(' || folded[i] == '{') {
         std::size_t j = folded.find(folded[i] == '(' ? ')' : '}', i + 1);
-        if (j != std::string::npos && j - i > 6 && j - i < 16384) {
+        if (j != std::string::npos && j - i > 6 && j - i < 65536) {
           std::string_view inner = std::string_view(folded).substr(i + 1, j - i - 1);
-          if (inner.find(',') != std::string_view::npos) {
+          if (inner.find(',') != std::string::npos) {
             bool printable = true;
             std::string dec = decode_byte_list(inner, &printable);
             if (!dec.empty()) {
-              if (dec.size() >= 16) try_xor_bruteforce(dec, layers, seen);
-              if (printable) add_layer(std::move(dec));
+              const auto* dp = reinterpret_cast<const unsigned char*>(dec.data());
+              if ((dec.size() >= 3 && dp[0] == 0x1B && dp[1] == 'L' && dp[2] == 'J')
+                  || (dec.size() >= 4 && dp[0] == 0x1B && dp[1] == 'L' && dp[2] == 'u' && dp[3] == 'a')) {
+                extract_luajit_bytecode_strings(dp, dec.size(), layers, seen);
+              } else {
+                if (dec.size() >= 10) try_xor_bruteforce(dec, layers, seen);
+                if (printable) add_layer(std::move(dec));
+              }
             }
           }
         }
@@ -1212,6 +1298,8 @@ bool dg_standalone::core::block_suspicious_scripts() { std::lock_guard<std::mute
 bool dg_standalone::core::unload_suspicious_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.unload_suspicious_scripts; }
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
+bool dg_standalone::core::is_samp_tracker_active() { return g_samp_tracker_active.load(std::memory_order_acquire); }
+std::int16_t dg_standalone::core::get_active_dialog_id() { std::lock_guard<std::mutex> l(g_state_mutex); return g_dialog.active ? g_dialog.active_dialog_id : static_cast<std::int16_t>(-1); }
 
 void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text)
 {
