@@ -3,6 +3,7 @@
 #include "script.h"
 #include <filesystem>
 #include <list>
+#include <type_traits>
 
 namespace lua {
 class script_manager {
@@ -33,7 +34,12 @@ class script_manager {
         }
 
         for (auto i : it_2->second) {
-          std::optional<sol::error> e = fn(i);
+          std::optional<sol::error> e;
+          if constexpr (std::is_invocable_v<F, script&, sol::protected_function>) {
+            e = fn(it->second, i);
+          } else {
+            e = fn(i);
+          }
           if (e.has_value() && !it->second.dying) {
             it->second.dying = true;
             logger::log<logger::LV_ERROR>(&it->second, "{}", e->what());

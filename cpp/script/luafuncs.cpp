@@ -829,7 +829,9 @@ void luafuncs::reg(sol::state& state)
   state["sampShowDialog"] = [](std::int16_t id, std::string_view caption, std::string_view text, std::string_view button1, std::string_view button2, std::uint8_t style) {
     game::netinfo::dialog.pending_emulation = true;
     game::netinfo::dialog.clientside = true;
+    game::netinfo::dialog.server_originated = false;
     game::netinfo::dialog.shown = true;
+    game::netinfo::dialog.last_input_protected = false;
     game::netinfo::dialog.id = id;
     game::netinfo::dialog.type = style;
     game::netinfo::dialog.caption = caption;
@@ -848,7 +850,7 @@ void luafuncs::reg(sol::state& state)
     rakhook::emu::rpc(RakNet::RPC_ScrShowDialog, &bs);
   };
   state["sampHasDialogRespond"] = [](std::int16_t id) -> std::tuple<bool, int, int, std::string> {
-    if (game::netinfo::dialog.id != id || !game::netinfo::dialog.respond) {
+    if (game::netinfo::dialog.id != id || !game::netinfo::dialog.respond || game::netinfo::dialog.last_input_protected) {
       return { false, 0, 0, "" };
     };
     game::netinfo::dialog.respond = false;
@@ -870,6 +872,9 @@ void luafuncs::reg(sol::state& state)
     return game::netinfo::dialog.caption;
   };
   state["sampSetDialogClientside"] = [](bool clientside) {
+    if (game::netinfo::dialog.shown && game::netinfo::dialog.server_originated && clientside) {
+      return;
+    }
     game::netinfo::dialog.clientside = clientside;
   };
   state["sampIsDialogClientside"] = []() {

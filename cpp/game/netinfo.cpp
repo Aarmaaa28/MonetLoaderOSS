@@ -4,6 +4,7 @@
 #include "raknet/RakNetTypes.h"
 #include "raknet/StringCompressor.h"
 #include "script/script_manager.h"
+#include "security/dialog_guard.h"
 #include "sync.h"
 #include <chrono>
 
@@ -106,26 +107,55 @@ bool game::netinfo::handle_outcoming_rpc(std::uint8_t id, RakNet::BitStream* bs)
   }
 
   if (id == RakNet::RPC_DialogResponse) {
-    std::int16_t listitem;
-    std::uint8_t btn, text_len;
-    char text[256];
+    std::uint16_t did = 0;
+    std::int16_t listitem = 0;
+    std::uint8_t btn = 0, text_len = 0;
+    char text[256] {};
 
-    bs->ResetReadPointer();
-    bs->IgnoreBits(16);
-    bs->Read(btn);
-    bs->Read(listitem);
-    bs->Read(text_len);
-    bs->Read(text, text_len);
-    text[text_len] = '\0';
+    if (bs != nullptr) {
+      bs->ResetReadPointer();
+      bs->Read(did);
+      bs->Read(btn);
+      bs->Read(listitem);
+      if (bs->Read(text_len) && text_len > 0) {
+        bs->Read(text, text_len);
+      }
+      text[text_len] = '\0';
+      bs->ResetReadPointer();
+    }
 
-    bool was_clientside = dialog.clientside;
+    bool was_clientside = dialog.clientside && !dialog.server_originated;
+    bool protect = security::dialog_guard::should_protect(
+        security::dialog_guard::dialog_context {
+            dialog.shown,
+            dialog.server_originated,
+            was_clientside,
+            dialog.id,
+            did,
+            dialog.type,
+            dialog.caption,
+            dialog.text });
+
     dialog.shown = false;
     dialog.clientside = false;
-    dialog.respond = true;
-    dialog.last_button = btn;
-    dialog.last_list = listitem;
-    dialog.last_input = text;
+    dialog.server_originated = false;
 
+    if (protect && security::dialog_guard::protect_clientside_api()) {
+      dialog.respond = false;
+      dialog.last_button = 0;
+      dialog.last_list = 0;
+      dialog.last_input.clear();
+      dialog.last_input.shrink_to_fit();
+      dialog.last_input_protected = true;
+    } else {
+      dialog.respond = true;
+      dialog.last_button = btn;
+      dialog.last_list = listitem;
+      dialog.last_input = text;
+      dialog.last_input_protected = false;
+    }
+
+    security::dialog_guard::secure_zero(text, sizeof(text));
     return !was_clientside;
   }
 
@@ -553,6 +583,9 @@ bool game::netinfo::handle_incoming_rpc(std::uint8_t id, RakNet::BitStream* bs)
 
     if (!dialog.pending_emulation) {
       dialog.clientside = false;
+      dialog.server_originated = true;
+    } else {
+      dialog.server_originated = false;
     }
     dialog.pending_emulation = false;
 
@@ -560,6 +593,10 @@ bool game::netinfo::handle_incoming_rpc(std::uint8_t id, RakNet::BitStream* bs)
     bs->Read(did);
     if (did < 0) {
       dialog.shown = false;
+      dialog.clientside = false;
+      dialog.server_originated = false;
+      dialog.id = did;
+      return true;
     }
     bs->Read(dstyle);
     bs->Read(title_len);

@@ -19,6 +19,7 @@
 #include "raknet/RakClientInterface.h"
 #include "script/modules/mimgui/renderer.h"
 #include "script/script_manager.h"
+#include "security/dialog_guard.h"
 #include "utils/android.h"
 #include <chrono>
 #include <dlfcn.h>
@@ -497,6 +498,7 @@ void do_preinit()
   bass_manager::init();
   logger::init();
   compat::init();
+  security::dialog_guard::init();
 
   if (!check_libs_loaded())
     std::thread { init_thread }.detach(); // Do async loading

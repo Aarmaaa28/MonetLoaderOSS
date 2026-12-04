@@ -49,8 +49,10 @@ class netinfo {
   struct dialog_info {
     bool shown;
     bool clientside;
+    bool server_originated;
     bool pending_emulation;
     bool respond;
+    bool last_input_protected;
     std::int16_t id;
     std::uint8_t type;
     std::string caption;
@@ -225,6 +227,12 @@ class netinfo {
     local_player.streamed_in = false;
     max_id = local_player_id;
     online = 1;
+    dialog.shown = false;
+    dialog.clientside = false;
+    dialog.server_originated = false;
+    dialog.respond = false;
+    dialog.last_input_protected = false;
+    dialog.last_input.clear();
     remote_players.clear();
     _ped_to_id.clear();
     _car_to_id.clear();

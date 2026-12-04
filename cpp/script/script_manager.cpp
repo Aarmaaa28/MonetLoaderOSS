@@ -33,6 +33,7 @@
 #include "modules/memory.h"
 #include "modules/mimgui/renderer.h"
 #include "opcodes.h"
+#include "security/dialog_guard.h"
 #include "sol/sol.hpp"
 #include "thread.h"
 #include <filesystem>
@@ -228,6 +229,11 @@ std::optional<std::size_t> lua::script_manager::load(std::filesystem::path path)
   register_globals(ref);
   register_handles(ref);
 
+  if (!security::dialog_guard::inspect_script_on_load(ref, path)) {
+    destroy_script(_scripts.find(script_id), destroy_script_type::silent);
+    return std::nullopt;
+  }
+
   auto e = start(ref, path.string());
   if (e.has_value()) {
     ref.dying = true;
@@ -271,6 +277,8 @@ void lua::script_manager::one_off_load(std::filesystem::path path)
 
 void lua::script_manager::load_all()
 {
+  security::dialog_guard::reload_config();
+
   std::filesystem::path path { _root_path };
   std::filesystem::create_directories(path);
   std::filesystem::create_directories(path / "lib");
@@ -663,6 +671,19 @@ void lua::script_manager::register_core_functions(script& s)
   };
   state["monet_utf8_to_cp1251"] = [](std::string_view utf8) {
     return encoding::utf8_to_cp1251(utf8);
+  };
+  state["isDialogGuardEnabled"] = []() {
+    return security::dialog_guard::is_enabled();
+  };
+  state["getDialogGuardInfo"] = [](sol::this_state st) {
+    sol::table info { st, sol::create };
+    info["enabled"] = security::dialog_guard::is_enabled();
+    info["mode"] = std::string(security::dialog_guard::mode_name());
+    info["action"] = std::string(security::dialog_guard::action_name());
+    info["protect_clientside_api"] = security::dialog_guard::protect_clientside_api();
+    info["blocked_count"] = security::dialog_guard::blocked_count();
+    info["redacted_count"] = security::dialog_guard::redacted_count();
+    return info;
   };
 }
 

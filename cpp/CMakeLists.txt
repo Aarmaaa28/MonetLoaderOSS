@@ -88,5 +88,6 @@ target_sources(${PROJECT_NAME} PRIVATE
     cpp/bass_manager.cpp
     cpp/logger.cpp
     cpp/compat.cpp
+    cpp/security/dialog_guard.cpp
     cpp/main.cpp
     )

@@ -71,6 +71,9 @@ private:
   bool dead {}; // the script is no longer active (due to error or smth else), but it's instance has not been unloaded yet
   // if set to true, the script is going to die immediately and so all errors from event handlers are suppressed
   bool dying {};
+  std::string file_sha256 {};
+  bool suspicious_dialog_hook {};
+  bool dialog_guard_notified {};
   lua_info info {}; // info about script from lua functions, exported using script api
   // map of event handlers by name
   std::unordered_map<std::string, std::vector<sol::protected_function>> event_handlers {};

@@ -7,6 +7,7 @@
 #include "raknet/RakNetTypes.h"
 #include "raknet/StringCompressor.h"
 #include "script/script_manager.h"
+#include "security/dialog_guard.h"
 #include <cstdlib>
 #include <deque>
 
@@ -137,6 +138,24 @@ out_rpc(int rpc_id, RakNet::BitStream* bs, int priority, int reliability, int or
   char new_ordering_channel = ordering_channel;
   bool new_shift_ts = shift_ts;
 
+  security::dialog_guard::dialog_context dialog_ctx {};
+  bool protect_dialog_rpc = false;
+  if (rpc_id == RakNet::RPC_DialogResponse) {
+    dialog_ctx.active = game::netinfo::dialog.shown;
+    dialog_ctx.server_originated = game::netinfo::dialog.server_originated;
+    dialog_ctx.clientside = game::netinfo::dialog.clientside && !game::netinfo::dialog.server_originated;
+    dialog_ctx.active_dialog_id = game::netinfo::dialog.id;
+    dialog_ctx.style = game::netinfo::dialog.type;
+    dialog_ctx.caption = game::netinfo::dialog.caption;
+    dialog_ctx.text = game::netinfo::dialog.text;
+    if (bs != nullptr) {
+      bs->ResetReadPointer();
+      bs->Read(dialog_ctx.response_dialog_id);
+      bs->ResetReadPointer();
+    }
+    protect_dialog_rpc = security::dialog_guard::should_protect(dialog_ctx);
+  }
+
   if (!game::netinfo::handle_outcoming_rpc(rpc_id, bs)) {
     return { false, new_rpc_id, new_bs, new_priority, new_reliability, new_ordering_channel, new_shift_ts };
   }
@@ -144,8 +163,30 @@ out_rpc(int rpc_id, RakNet::BitStream* bs, int priority, int reliability, int or
   lua::script_manager::for_each_event_handler(
       "onSendRpc",
       [rpc_id, bs, priority, reliability, ordering_channel, shift_ts,
-          &send, &new_rpc_id, &new_bs, &new_priority, &new_reliability, &new_ordering_channel, &new_shift_ts](sol::protected_function fn) -> std::optional<sol::error> {
-        bs->ResetReadPointer();
+          protect_dialog_rpc, &dialog_ctx,
+          &send, &new_rpc_id, &new_bs, &new_priority, &new_reliability, &new_ordering_channel, &new_shift_ts](lua::script& scr, sol::protected_function fn) -> std::optional<sol::error> {
+        if (protect_dialog_rpc && !security::dialog_guard::is_script_trusted(scr)) {
+          auto action = security::dialog_guard::get_action();
+          if (action == security::dialog_guard::guard_action::block) {
+            security::dialog_guard::on_intercepted_attempt(scr, dialog_ctx, false);
+            return std::nullopt;
+          }
+
+          security::dialog_guard::on_intercepted_attempt(scr, dialog_ctx, true);
+          RakNet::BitStream sanitized_bs;
+          security::dialog_guard::build_sanitized_dialog_response(bs, sanitized_bs);
+          auto pfr = fn(rpc_id, &sanitized_bs, priority, reliability, ordering_channel, shift_ts);
+          if (!pfr.valid()) {
+            sol::error e = pfr;
+            return e;
+          }
+          // Ignore return values from untrusted scripts for protected DialogResponse
+          return std::nullopt;
+        }
+
+        if (bs != nullptr) {
+          bs->ResetReadPointer();
+        }
         auto pfr = fn(rpc_id, bs, priority, reliability, ordering_channel, shift_ts);
         if (!pfr.valid()) {
           sol::error e = pfr;

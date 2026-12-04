@@ -1,0 +1,118 @@
+name: Build MonetLoaderOSS
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: CMake build type
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+
+jobs:
+  build:
+    name: Build (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi:
+          - armeabi-v7a
+          - arm64-v8a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+
+      - name: Resolve Android NDK path
+        run: |
+          NDK_PATH="${{ steps.setup-ndk.outputs.ndk-path }}"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -f "$NDK_PATH/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK toolchain not found!" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_PATH"
+
+      - name: Configure CMake
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'Release' }}"
+          cmake -S . -B "build-${{ matrix.abi }}" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
+
+      - name: Build libmonetloader.so
+        run: cmake --build "build-${{ matrix.abi }}" --parallel
+
+      - name: Stage artifact
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'Release' }}"
+          if [ "$BUILD_TYPE" = "Debug" ]; then
+            LUA_VARIANT="shared_debug"
+          else
+            LUA_VARIANT="shared_release"
+          fi
+
+          OUT="out/${{ matrix.abi }}"
+          mkdir -p "$OUT/libs/${{ matrix.abi }}"
+          cp "build-${{ matrix.abi }}/libmonetloader.so" "$OUT/libs/${{ matrix.abi }}/libmonetloader.so"
+          cp "lib/lua/bin/${{ matrix.abi }}/$LUA_VARIANT/libluajit-5.1.so" "$OUT/libs/${{ matrix.abi }}/libluajit-5.1.so"
+          cp -r dist "$OUT/dist"
+          ls -lh "$OUT/libs/${{ matrix.abi }}"
+
+      - name: Upload ${{ matrix.abi }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: monetloader-${{ matrix.abi }}
+          path: out/${{ matrix.abi }}
+          if-no-files-found: error
+
+  package:
+    name: Package Combined Artifacts
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combine ABIs and dist
+        run: |
+          mkdir -p combined/libs
+          cp -r artifacts/monetloader-armeabi-v7a/libs/armeabi-v7a combined/libs/
+          cp -r artifacts/monetloader-arm64-v8a/libs/arm64-v8a combined/libs/
+          cp -r artifacts/monetloader-arm64-v8a/dist combined/dist
+          find combined -maxdepth 3 -ls
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: monetloader-all
+          path: combined
+          if-no-files-found: error
