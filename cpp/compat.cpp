@@ -14,78 +14,89 @@
 namespace {
 void set_default_profile(rapidjson::Document& doc)
 {
-  doc["gtasa_name"].SetString("libGTASA.so", doc.GetAllocator());
-  doc["compat_scripts"].SetArray();
+  doc.SetObject();
+  auto& alloc = doc.GetAllocator();
+
+  doc.AddMember("gtasa_name", rapidjson::Value("libGTASA.so", alloc), alloc);
+  doc.AddMember("compat_scripts", rapidjson::Value(rapidjson::kArrayType), alloc);
 
 #if INTPTR_MAX == INT64_MAX
-  doc["profile_name"].SetString("default GTA:2.1 SAMP:NULL", doc.GetAllocator());
-  doc["samp_name"] = "";
-  doc["receiveignorerpc_pattern"] = "";
-  doc["cnetgame_ctor_pattern"] = "";
-  doc["rakclientinterface_netgame_offset"] = 0;
-  doc["use_samp_touch_workaround"] = false;
-  doc["nveventinsertnewest_offset"] = 0x0;
+  doc.AddMember("profile_name", rapidjson::Value("default GTA:2.1 SAMP:NULL", alloc), alloc);
+  doc.AddMember("samp_name", rapidjson::Value("", alloc), alloc);
+  doc.AddMember("receiveignorerpc_pattern", rapidjson::Value("", alloc), alloc);
+  doc.AddMember("cnetgame_ctor_pattern", rapidjson::Value("", alloc), alloc);
+  doc.AddMember("rakclientinterface_netgame_offset", 0, alloc);
+  doc.AddMember("use_samp_touch_workaround", false, alloc);
+  doc.AddMember("nveventinsertnewest_offset", 0x0, alloc);
 #else
-  doc["profile_name"].SetString("default GTA:2.0 SAMP:ARZ-15.0.8", doc.GetAllocator());
-  doc["samp_name"].SetString("libsamp.so", doc.GetAllocator());
-  doc["receiveignorerpc_pattern"].SetString(
-      "F0B503AF2DE900????B004460068C16A20468847",
-      doc.GetAllocator());
-  doc["cnetgame_ctor_pattern"].SetString(
-      "F0B503AF2DE9000788B00D46????9146????0446002079447A44",
-      doc.GetAllocator());
-  doc["rakclientinterface_netgame_offset"] = 528;
-  doc["use_samp_touch_workaround"] = true;
-  doc["nveventinsertnewest_offset"] = 0x27C4F0;
+  doc.AddMember("profile_name", rapidjson::Value("default GTA:2.0 SAMP:ARZ-15.0.8", alloc), alloc);
+  doc.AddMember("samp_name", rapidjson::Value("libsamp.so", alloc), alloc);
+  doc.AddMember("receiveignorerpc_pattern",
+      rapidjson::Value("F0B503AF2DE900????B004460068C16A20468847", alloc),
+      alloc);
+  doc.AddMember("cnetgame_ctor_pattern",
+      rapidjson::Value("F0B503AF2DE9000788B00D46????9146????0446002079447A44", alloc),
+      alloc);
+  doc.AddMember("rakclientinterface_netgame_offset", 528, alloc);
+  doc.AddMember("use_samp_touch_workaround", true, alloc);
+  doc.AddMember("nveventinsertnewest_offset", 0x27C4F0, alloc);
 #endif
+}
+
+void write_profile_file(const std::filesystem::path& path, const rapidjson::Document& doc)
+{
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) {
+    return;
+  }
+
+  std::ofstream f { path };
+  if (f) {
+    rapidjson::OStreamWrapper f_wrap { f };
+    rapidjson::PrettyWriter<rapidjson::OStreamWrapper> out { f_wrap };
+    doc.Accept(out);
+  }
 }
 }
 
 void compat::init()
 {
-  std::filesystem::path path = file_manager::public_external_storage / "monetloader/compat/profile.json";
-
-  // set default profile
-
   rapidjson::Document doc {};
   set_default_profile(doc);
 
-  // try to load user profile
+  bool should_rewrite = false;
+  std::filesystem::path path {};
+  std::error_code ec;
 
-  if (!std::filesystem::exists(path)) {
-    // if profile does not exists, write default one
-    std::filesystem::create_directories(path.parent_path());
+  if (!file_manager::public_external_storage.empty()) {
+    path = file_manager::public_external_storage / "monetloader/compat/profile.json";
 
-    std::ofstream f { path };
-    if (f) {
-      rapidjson::OStreamWrapper f_wrap { f };
-      rapidjson::PrettyWriter<rapidjson::OStreamWrapper> out { f_wrap };
-      doc.Accept(out);
-    }
-
-    f.clear();
-    f.close();
-  } else {
-    // load user profile
-
-    std::ifstream f { path };
-    if (f) {
-      rapidjson::IStreamWrapper f_wrap { f };
-      rapidjson::ParseResult result = doc.ParseStream(f_wrap);
-      if (result.Code() != rapidjson::kParseErrorNone) {
-        logger::log<logger::LV_ERROR, false>(nullptr,
-            "{}: {} (at: {})",
-            "failed to parse compat profile file",
-            rapidjson::GetParseError_En(result.Code()),
-            result.Offset());
-      }
+    if (!std::filesystem::exists(path, ec)) {
+      write_profile_file(path, doc);
     } else {
-      logger::log<logger::LV_ERROR, false>(nullptr,
-          "{}", "failed to open compat profile file, using default");
+      std::ifstream f { path };
+      if (f) {
+        rapidjson::IStreamWrapper f_wrap { f };
+        rapidjson::ParseResult result = doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(f_wrap);
+        if (result.Code() != rapidjson::kParseErrorNone) {
+          logger::log<logger::LV_ERROR, false>(nullptr,
+              "{}: {} (at: {})",
+              "failed to parse compat profile file",
+              rapidjson::GetParseError_En(result.Code()),
+              result.Offset());
+          if (result.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) {
+            should_rewrite = true;
+          }
+          set_default_profile(doc);
+        } else if (doc.IsNull()) {
+          should_rewrite = true;
+        }
+      } else {
+        logger::log<logger::LV_ERROR, false>(nullptr,
+            "{}", "failed to open compat profile file, using default");
+      }
     }
-
-    f.clear();
-    f.close();
   }
 
   // validate profile
@@ -100,7 +111,8 @@ void compat::init()
   const char* s_use_samp_touch_workaround = "use_samp_touch_workaround";
   const char* s_nveventinsertnewest_offset = "nveventinsertnewest_offset";
 
-  if (!doc.HasMember(s_gtasa_name) || !doc[s_gtasa_name].IsString()
+  if (!doc.IsObject()
+      || !doc.HasMember(s_gtasa_name) || !doc[s_gtasa_name].IsString()
       || !doc.HasMember(s_compat_scripts) || !doc[s_compat_scripts].IsArray()
       || !doc.HasMember(s_profile_name) || !doc[s_profile_name].IsString()
       || !doc.HasMember(s_samp_name) || !doc[s_samp_name].IsString()
@@ -112,6 +124,10 @@ void compat::init()
     logger::log<logger::LV_ERROR, false>(nullptr,
         "{}", "invalid compat profile, using default");
     set_default_profile(doc);
+  }
+
+  if (should_rewrite && !path.empty()) {
+    write_profile_file(path, doc);
   }
 
   // parse profile

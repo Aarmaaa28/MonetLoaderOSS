@@ -11,6 +11,8 @@ add_compile_options(-ffunction-sections -fdata-sections -fno-rtti -fexceptions
 
 if(${ANDROID_ABI} STREQUAL "armeabi-v7a")
     add_compile_options(-mfloat-abi=softfp)
+elseif(${ANDROID_ABI} STREQUAL "arm64-v8a")
+    add_link_options(-Wl,-z,max-page-size=16384)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")

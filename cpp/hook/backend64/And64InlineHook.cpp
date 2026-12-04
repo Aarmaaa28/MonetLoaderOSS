@@ -31,6 +31,7 @@
 #define  __STDC_FORMAT_MACROS
 #include "And64InlineHook.hpp"
 #include <sys/mman.h>
+#include <unistd.h>
 #include <android/log.h>
 #include <cstddef>
 #include <cstdlib>
@@ -108,22 +109,31 @@ public:
 
 //-------------------------------------------------------------------------
 
+static inline uintptr_t A64GetPageSize()
+{
+    static const uintptr_t kPageSize = []() -> uintptr_t {
+        long sz = ::sysconf(_SC_PAGESIZE);
+        return sz > 0 ? static_cast<uintptr_t>(sz) : 4096u;
+    }();
+    return kPageSize;
+}
+
 #define ALIGN_UP(x, n)              (((x) + ((n) - 1)) & ~((n) - 1))
 #define ALIGN_DOWN(x, n)            ((x) & -(n))
 #define TO_INTPTR(p)                (reinterpret_cast<intptr_t>(p))
 #define TO_UINTPTR(p)               (reinterpret_cast<uintptr_t>(p))
 #define TO_PTR(p)                   (reinterpret_cast<void*>(p))
-#define PAGE_SIZE                   4096
-#define PAGE_ALIGN(n)               ALIGN_UP(static_cast<uintptr_t>(n), PAGE_SIZE)
-#define TO_PTR_ALIGN(x)             TO_PTR(ALIGN_DOWN(reinterpret_cast<uintptr_t>(x), PAGE_SIZE))
+#define PAGE_SIZE_DYN               A64GetPageSize()
+#define PAGE_ALIGN(n)               ALIGN_UP(static_cast<uintptr_t>(n), PAGE_SIZE_DYN)
+#define TO_PTR_ALIGN(x)             TO_PTR(ALIGN_DOWN(reinterpret_cast<uintptr_t>(x), PAGE_SIZE_DYN))
 #define COUNTOF(x)                  static_cast<intptr_t>(sizeof(x) / sizeof((x)[0])) // must be signed
 #define ATOMIC_CMPSWAP(p, v, n)     __sync_bool_compare_and_swap(p, v, n)
 #define FLUSH_CACHE(c, n)           __builtin___clear_cache(reinterpret_cast<char *>(c), reinterpret_cast<char *>(c) + (n))
 #define MAKE_RWX(p, n)              ::mprotect(TO_PTR_ALIGN(p), \
-                                              PAGE_ALIGN(TO_UINTPTR(p) + (n)) != PAGE_ALIGN(TO_UINTPTR(p)) ? PAGE_ALIGN(n) + PAGE_SIZE : PAGE_ALIGN(n), \
+                                              ALIGN_UP(TO_UINTPTR(p) + (n), PAGE_SIZE_DYN) - ALIGN_DOWN(TO_UINTPTR(p), PAGE_SIZE_DYN), \
                                               PROT_READ | PROT_WRITE | PROT_EXEC)
 #define MAKE_RX(p, n)              ::mprotect(TO_PTR_ALIGN(p), \
-                                              PAGE_ALIGN(TO_UINTPTR(p) + (n)) != PAGE_ALIGN(TO_UINTPTR(p)) ? PAGE_ALIGN(n) + PAGE_SIZE : PAGE_ALIGN(n), \
+                                              ALIGN_UP(TO_UINTPTR(p) + (n), PAGE_SIZE_DYN) - ALIGN_DOWN(TO_UINTPTR(p), PAGE_SIZE_DYN), \
                                               PROT_READ | PROT_EXEC)
 
 //-------------------------------------------------------------------------
@@ -487,7 +497,7 @@ struct BackupData {
 
 static std::mutex g_insns_pool_mutex;
 static bool g_insns_pool_state[A64_MAX_BACKUPS]{};
-alignas(PAGE_SIZE) static uint32_t g_insns_pool[A64_MAX_BACKUPS][A64_MAX_INSTRUCTIONS * 10];
+alignas(16384) static uint32_t g_insns_pool[A64_MAX_BACKUPS][A64_MAX_INSTRUCTIONS * 10];
 
 static std::mutex g_backups_mutex;
 static std::unordered_map<void*, BackupData> g_backups;

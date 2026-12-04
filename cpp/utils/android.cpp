@@ -78,55 +78,104 @@ void jni_init_context_and_classloader(JNIEnv* env)
 
 void jni_init_external_storage(JNIEnv* env)
 {
+  if (g_context == nullptr) {
+    return;
+  }
   jclass c_context = env->GetObjectClass(g_context);
 
   // Get objects
   jmethodID m_get_external_files_dir = env->GetMethodID(c_context,
       "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
   jobject o_external_files = env->CallObjectMethod(g_context, m_get_external_files_dir, nullptr);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    o_external_files = nullptr;
+  }
+
   jmethodID m_get_external_media_dirs = env->GetMethodID(c_context,
       "getExternalMediaDirs", "()[Ljava/io/File;");
   auto o_external_media_array = static_cast<jobjectArray>(env->CallObjectMethod(g_context, m_get_external_media_dirs));
-  jobject o_external_media = env->GetObjectArrayElement(o_external_media_array, 0);
-  env->DeleteLocalRef(o_external_media_array);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    o_external_media_array = nullptr;
+  }
+
+  jobject o_external_media = nullptr;
+  if (o_external_media_array != nullptr && env->GetArrayLength(o_external_media_array) > 0) {
+    o_external_media = env->GetObjectArrayElement(o_external_media_array, 0);
+  }
+  if (o_external_media_array != nullptr) {
+    env->DeleteLocalRef(o_external_media_array);
+  }
   env->DeleteLocalRef(c_context);
 
-  // Now, get paths from objects
-  jclass c_file = env->GetObjectClass(o_external_files);
+  jclass c_file = env->FindClass("java/io/File");
   jmethodID m_get_canonical_path = env->GetMethodID(c_file,
       "getCanonicalPath", "()Ljava/lang/String;");
-  auto s_external_files_path = static_cast<jstring>(env->CallObjectMethod(o_external_files, m_get_canonical_path));
-  auto s_external_media_path = static_cast<jstring>(env->CallObjectMethod(o_external_media, m_get_canonical_path));
-  env->DeleteLocalRef(c_file);
-  env->DeleteLocalRef(o_external_media);
-  env->DeleteLocalRef(o_external_files);
 
-  // And finally, convert paths to std::string
+  jstring s_external_files_path = nullptr;
+  if (o_external_files != nullptr) {
+    s_external_files_path = static_cast<jstring>(env->CallObjectMethod(o_external_files, m_get_canonical_path));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      s_external_files_path = nullptr;
+    }
+    env->DeleteLocalRef(o_external_files);
+  }
+
+  jstring s_external_media_path = nullptr;
+  if (o_external_media != nullptr) {
+    s_external_media_path = static_cast<jstring>(env->CallObjectMethod(o_external_media, m_get_canonical_path));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      s_external_media_path = nullptr;
+    }
+    env->DeleteLocalRef(o_external_media);
+  }
+  env->DeleteLocalRef(c_file);
+
+  // Convert paths to std::string
   andutils::jni::get_external_storage() = jni_get_string(env, s_external_files_path);
   andutils::jni::get_external_media() = jni_get_string(env, s_external_media_path);
 
-  // Final cleanup
-  env->DeleteLocalRef(s_external_media_path);
-  env->DeleteLocalRef(s_external_files_path);
+  if (s_external_media_path != nullptr) {
+    env->DeleteLocalRef(s_external_media_path);
+  }
+  if (s_external_files_path != nullptr) {
+    env->DeleteLocalRef(s_external_files_path);
+  }
 }
 
 void jni_init_clipboard(JNIEnv* env)
 {
+  if (g_context == nullptr) {
+    return;
+  }
   // Get clipboard service in UI thread
   jclass c_context = env->GetObjectClass(g_context);
   jmethodID m_get_system_service = env->GetMethodID(c_context,
       "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
   jstring s_clipboard_service = env->NewStringUTF("clipboard");
   jobject o_clipboard_manager = env->CallObjectMethod(g_context, m_get_system_service, s_clipboard_service);
-  g_clipboard_manager = env->NewGlobalRef(o_clipboard_manager);
-  env->DeleteLocalRef(o_clipboard_manager);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    o_clipboard_manager = nullptr;
+  }
+  if (o_clipboard_manager != nullptr) {
+    g_clipboard_manager = env->NewGlobalRef(o_clipboard_manager);
+    env->DeleteLocalRef(o_clipboard_manager);
+  }
   env->DeleteLocalRef(s_clipboard_service);
   env->DeleteLocalRef(c_context);
 
   // FindClass is fucked in threads
   jclass c_clip_data = env->FindClass("android/content/ClipData");
-  g_clip_data_class = static_cast<jclass>(env->NewGlobalRef(c_clip_data));
-  env->DeleteLocalRef(c_clip_data);
+  if (c_clip_data != nullptr) {
+    g_clip_data_class = static_cast<jclass>(env->NewGlobalRef(c_clip_data));
+    env->DeleteLocalRef(c_clip_data);
+  } else {
+    env->ExceptionClear();
+  }
 }
 
 // Returns a local reference to ClassLoader
@@ -137,11 +186,18 @@ jobject jni_load_dex(JNIEnv* env, void* data, std::size_t length)
   if (c_memory_dexloader != nullptr) {
     jmethodID m_init = env->GetMethodID(c_memory_dexloader,
         "<init>", "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
-    jobject o_byte_buffer = env->NewDirectByteBuffer(data, static_cast<jlong>(length));
-    jobject o_classloader = env->NewObject(c_memory_dexloader, m_init, o_byte_buffer, g_classloader);
-    env->DeleteLocalRef(o_byte_buffer);
+    jobject o_byte_buffer = m_init ? env->NewDirectByteBuffer(data, static_cast<jlong>(length)) : nullptr;
+    jobject o_classloader = o_byte_buffer ? env->NewObject(c_memory_dexloader, m_init, o_byte_buffer, g_classloader) : nullptr;
+    if (o_byte_buffer) {
+      env->DeleteLocalRef(o_byte_buffer);
+    }
     env->DeleteLocalRef(c_memory_dexloader);
-    return o_classloader;
+    if (!env->ExceptionCheck() && o_classloader != nullptr) {
+      return o_classloader;
+    }
+    if (o_classloader) {
+      env->DeleteLocalRef(o_classloader);
+    }
   }
   env->ExceptionClear();
 
@@ -151,26 +207,46 @@ jobject jni_load_dex(JNIEnv* env, void* data, std::size_t length)
   base_path /= andutils::get_package_name();
   base_path /= "code_cache";
 
+  std::error_code ec;
+  std::filesystem::create_directories(base_path, ec);
+  ec.clear();
+
   std::filesystem::path file_path;
   do {
     file_path = base_path / randutils::string(10, "0123456789ABCDEFGHIKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_");
-  } while (std::filesystem::exists(file_path));
+  } while (std::filesystem::exists(file_path, ec));
 
   std::FILE* fp = std::fopen(file_path.c_str(), "wb");
+  if (!fp) {
+    return nullptr;
+  }
   std::fwrite(data, 1, length, fp);
   std::fclose(fp);
 
   // And now, load via PathClassLoader
   jclass c_path_classloader = env->FindClass("dalvik/system/PathClassLoader");
+  if (!c_path_classloader) {
+    env->ExceptionClear();
+    std::filesystem::remove(file_path, ec);
+    return nullptr;
+  }
   jmethodID m_init = env->GetMethodID(c_path_classloader,
       "<init>", "(Ljava/lang/String;Ljava/lang/ClassLoader;)V");
   jstring s_file_path = env->NewStringUTF(file_path.c_str());
-  jobject o_classloader = env->NewObject(c_path_classloader, m_init, s_file_path, g_classloader);
-  env->DeleteLocalRef(s_file_path);
+  jobject o_classloader = (m_init && s_file_path) ? env->NewObject(c_path_classloader, m_init, s_file_path, g_classloader) : nullptr;
+  if (s_file_path) {
+    env->DeleteLocalRef(s_file_path);
+  }
   env->DeleteLocalRef(c_path_classloader);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (o_classloader) {
+      env->DeleteLocalRef(o_classloader);
+      o_classloader = nullptr;
+    }
+  }
 
   // Try to remove temp file, if we can
-  std::error_code ec;
   std::filesystem::remove(file_path, ec);
   ec.clear();
 
@@ -179,17 +255,43 @@ jobject jni_load_dex(JNIEnv* env, void* data, std::size_t length)
 
 jclass jni_load_class(JNIEnv* env, jobject classloader, const char* classname)
 {
-  static jmethodID m_load_class = ([env]() {
+  if (!classloader) {
+    return nullptr;
+  }
+
+  static jmethodID m_load_class = ([env]() -> jmethodID {
     jclass c_classloader = env->FindClass("java/lang/ClassLoader");
+    if (!c_classloader) {
+      env->ExceptionClear();
+      return nullptr;
+    }
     jmethodID result = env->GetMethodID(c_classloader,
         "loadClass", "(Ljava/lang/String;Z)Ljava/lang/Class;");
     env->DeleteLocalRef(c_classloader);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return nullptr;
+    }
     return result;
   })();
 
+  if (!m_load_class) {
+    return nullptr;
+  }
+
   jstring s_classname = env->NewStringUTF(classname);
+  if (!s_classname) {
+    return nullptr;
+  }
   auto o_class = static_cast<jclass>(env->CallObjectMethod(classloader, m_load_class, s_classname, true));
   env->DeleteLocalRef(s_classname);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (o_class) {
+      env->DeleteLocalRef(o_class);
+    }
+    return nullptr;
+  }
 
   return o_class;
 }
@@ -252,6 +354,9 @@ std::string& andutils::jni::get_external_media()
 
 std::string andutils::jni::get_clipboard(JNIEnv* env)
 {
+  if (g_clipboard_manager == nullptr) {
+    return "";
+  }
   // getPrimaryClip()
   jclass c_clipboard_manager = env->GetObjectClass(g_clipboard_manager);
   static jmethodID m_get_primary_clip = env->GetMethodID(c_clipboard_manager, "getPrimaryClip",
@@ -305,6 +410,9 @@ std::string andutils::jni::get_clipboard(JNIEnv* env)
 
 void andutils::jni::set_clipboard(JNIEnv* env, const char* value)
 {
+  if (g_clipboard_manager == nullptr || g_clip_data_class == nullptr) {
+    return;
+  }
   // ClipData.newPlainText("default", "...")
   static jmethodID m_new_plaintext = env->GetStaticMethodID(g_clip_data_class, "newPlainText",
       "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;");

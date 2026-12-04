@@ -168,10 +168,14 @@ void process_touch()
   for (auto& i : g_touch_queue) {
     if (!on_touch(i.type, i.num, i.x, i.y)) {
       using and_touchevent_t = void (*)(int, int, int, int);
-      if (o_and_touchevent.applied())
+      if (o_and_touchevent.applied()) {
         o_and_touchevent(i.type, i.num, i.x, i.y);
-      else
-        (*reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent))(i.type, i.num, i.x, i.y);
+      } else if (lib_manager::got_and_touchevent != 0) {
+        auto fn = *reinterpret_cast<and_touchevent_t*>(lib_manager::got_and_touchevent);
+        if (fn != nullptr) {
+          fn(i.type, i.num, i.x, i.y);
+        }
+      }
     }
   }
 
@@ -292,9 +296,21 @@ void* h_netgame_ctor(char* self, const char* address, int port, const char* nick
 // ------ Init ------
 void do_init()
 {
-  void* handle = dlopen(compat::gtasa_name.c_str(), RTLD_LAZY);
+  void* handle = dlopen(compat::gtasa_name.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+  if (!handle && !lib_manager::gtasa_path.empty()) {
+    handle = dlopen(lib_manager::gtasa_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+  }
+  if (!handle) {
+    handle = dlopen(compat::gtasa_name.c_str(), RTLD_LAZY);
+  }
+  if (!handle) {
+    logger::log<logger::LV_ERROR, false>(nullptr, "Failed to open '{}', aborting hook init.", compat::gtasa_name);
+    return;
+  }
+
   monethook::plt_scanner scanner { lib_manager::gtasa_base, lib_manager::gtasa_path.c_str() };
   if (!scanner.ok()) {
+    logger::log<logger::LV_ERROR, false>(nullptr, "plt_scanner failed for '{}'.", lib_manager::gtasa_path);
     dlclose(handle);
     return;
   }
@@ -407,7 +423,7 @@ void do_init()
     o_netgame_ctor = { scan_netgame.second, h_netgame_ctor };
     o_netgame_ctor.apply();
 
-    if (compat::use_samp_touch_workaround) {
+    if (compat::use_samp_touch_workaround && compat::nveventinsertnewest_offset != 0) {
       o_nveventinsertnewest = { lib_manager::gtasa_base + (compat::nveventinsertnewest_offset | 1), h_nveventinsertnewest };
       o_nveventinsertnewest.apply();
     } else {
@@ -459,6 +475,9 @@ bool check_libs_loaded()
 #endif
   ) {
     void* handle = dlopen(compat::gtasa_name.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!handle && !lib_manager::gtasa_path.empty()) {
+      handle = dlopen(lib_manager::gtasa_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    }
     if (!handle) {
       return false;
     }
@@ -469,6 +488,9 @@ bool check_libs_loaded()
 #endif
 #if SAMP_MODE >= 1
       handle = dlopen(compat::samp_name.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+      if (!handle && !lib_manager::samp_path.empty()) {
+        handle = dlopen(lib_manager::samp_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+      }
       if (!handle) {
         return false;
       }

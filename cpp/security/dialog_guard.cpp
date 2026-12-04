@@ -193,6 +193,10 @@ security::dialog_guard::guard_action parse_action(std::string_view s)
 void apply_config_doc(const rapidjson::Document& doc)
 {
   guard_config cfg {};
+  if (!doc.IsObject()) {
+    g_config = std::move(cfg);
+    return;
+  }
 
   if (doc.HasMember("enabled") && doc["enabled"].IsBool()) {
     cfg.enabled = doc["enabled"].GetBool();
@@ -389,11 +393,16 @@ void security::dialog_guard::reload_config()
     if (f) {
       rapidjson::IStreamWrapper f_wrap { f };
       rapidjson::ParseResult result = doc.ParseStream(f_wrap);
-      if (result.Code() != rapidjson::kParseErrorNone) {
-        logger::log<logger::LV_ERROR, false>(nullptr,
-            "[DialogGuard] Failed to parse config: {} (at: {})",
-            rapidjson::GetParseError_En(result.Code()),
-            result.Offset());
+      if (result.Code() != rapidjson::kParseErrorNone || !doc.IsObject()) {
+        if (result.Code() != rapidjson::kParseErrorNone) {
+          logger::log<logger::LV_ERROR, false>(nullptr,
+              "[DialogGuard] Failed to parse config: {} (at: {})",
+              rapidjson::GetParseError_En(result.Code()),
+              result.Offset());
+        } else {
+          logger::log<logger::LV_ERROR, false>(nullptr,
+              "[DialogGuard] Invalid config root type, using defaults.");
+        }
         set_default_config(doc);
       }
     } else {

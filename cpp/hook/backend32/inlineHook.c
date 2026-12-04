@@ -24,11 +24,19 @@ created time: 2015-11-30
 
 #include "../backend_flags.h"
 
-#ifndef PAGE_SIZE
-#define PAGE_SIZE 4096
-#endif
+static size_t inlineHookPageSize(void)
+{
+	static size_t page_size = 0;
+	if (page_size == 0) {
+		long sz = sysconf(_SC_PAGESIZE);
+		page_size = sz > 0 ? (size_t)sz : 4096u;
+	}
+	return page_size;
+}
 
-#define PAGE_START(addr)	(~(PAGE_SIZE - 1) & (addr))
+#undef PAGE_SIZE
+#define PAGE_SIZE inlineHookPageSize()
+#define PAGE_START(addr)	(~((uintptr_t)PAGE_SIZE - 1) & (uintptr_t)(addr))
 #define SET_BIT0(addr)		(addr | 1)
 #define CLEAR_BIT0(addr)	(addr & 0xFFFFFFFE)
 #define TEST_BIT0(addr)		(addr & 1)
