@@ -103,6 +103,8 @@ struct {
 
 std::mutex g_states_mutex;
 std::unordered_map<lua_State*, std::string> g_guarded_states;
+std::unordered_map<lua_State*, int> g_early_probe_count;
+std::unordered_set<lua_State*> g_fully_guarded_states;
 std::unordered_map<std::string, lua_State*> g_script_states;
 std::unordered_set<lua_State*> g_pending_unload_states;
 std::unordered_set<lua_State*> g_unloaded_states;
@@ -154,14 +156,78 @@ bool has_lua_wrap_api()
       && g_lua.createtable && g_lua.getmetatable && g_lua.setmetatable && g_lua.pcall;
 }
 
-std::string get_state_label(lua_State* L)
+int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
+
+bool is_generic_state_label(std::string_view s)
 {
-  std::lock_guard<std::mutex> lock(g_states_mutex);
-  auto it = g_guarded_states.find(L);
-  return it != g_guarded_states.end() ? it->second : std::string("lua_state");
+  return s.empty() || s == "lua_call" || s == "lua_pcall" || s == "lua_resume"
+      || s == "lua_state" || s == "<buffer>" || s == "unknown" || s == "unknown script";
 }
 
-int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
+std::string strip_chunk_prefix(std::string_view s)
+{
+  while (!s.empty() && s.front() == '@') s.remove_prefix(1);
+  return std::string(s);
+}
+
+std::string read_script_info_label(lua_State* L, int info_idx)
+{
+  std::string out;
+  int base = g_lua.gettop(L);
+  for (const char* field : { "path", "filename", "name" }) {
+    g_lua.getfield(L, info_idx, field);
+    if (g_lua.type(L, -1) == LUA_TSTRING) {
+      size_t len = 0;
+      const char* s = g_lua.tolstring(L, -1, &len);
+      if (s && len > 0) {
+        out.assign(s, len);
+        g_lua.settop(L, base);
+        break;
+      }
+    }
+    g_lua.settop(L, base);
+  }
+  return out;
+}
+
+std::string resolve_this_script_label(lua_State* L)
+{
+  if (!L || !has_lua_wrap_api()) return {};
+  if (g_lua.checkstack) g_lua.checkstack(L, 4);
+  int saved_top = g_lua.gettop(L);
+  std::string resolved;
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION && call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
+    resolved = read_script_info_label(L, g_lua.gettop(L));
+  }
+  g_lua.settop(L, saved_top);
+  if (!resolved.empty()) {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    g_guarded_states[L] = resolved;
+    g_script_states[resolved] = L;
+    g_script_states["@" + resolved] = L;
+  }
+  return resolved;
+}
+
+std::string get_state_label(lua_State* L)
+{
+  std::string cached;
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    if (auto it = g_guarded_states.find(L); it != g_guarded_states.end()) {
+      cached = it->second;
+    }
+  }
+  if (!is_generic_state_label(cached)) return cached;
+  if (L && !g_in_lua_guard && has_lua_wrap_api()) {
+    g_in_lua_guard = true;
+    std::string resolved = resolve_this_script_label(L);
+    g_in_lua_guard = false;
+    if (!resolved.empty()) return resolved;
+  }
+  return cached.empty() ? std::string("unknown script") : cached;
+}
 
 bool is_samp_ready_lua(lua_State* L, int saved_top)
 {
@@ -237,8 +303,10 @@ void try_unload_script(lua_State* L)
 
   if (has_this_script) {
     bool queued = false;
+    std::string resolved_lbl;
     if (call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
       int info_idx = g_lua.gettop(L);
+      resolved_lbl = read_script_info_label(L, info_idx);
       g_lua.getfield(L, info_idx, "unload");
       if (g_lua.type(L, -1) == LUA_TFUNCTION) {
         g_lua.pushvalue(L, info_idx);
@@ -248,14 +316,19 @@ void try_unload_script(lua_State* L)
     g_lua.settop(L, saved_top);
     g_in_lua_guard = false;
     if (queued) {
-      std::string lbl;
+      std::string lbl = resolved_lbl;
       {
         std::lock_guard<std::mutex> lock(g_states_mutex);
+        if (!resolved_lbl.empty()) {
+          g_guarded_states[L] = resolved_lbl;
+          g_script_states[resolved_lbl] = L;
+          g_script_states["@" + resolved_lbl] = L;
+        } else if (auto it = g_guarded_states.find(L); it != g_guarded_states.end()) {
+          lbl = it->second;
+        }
         g_unloaded_states.insert(L);
         g_pending_unload_states.erase(L);
         g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
-        auto it = g_guarded_states.find(L);
-        if (it != g_guarded_states.end()) lbl = it->second;
       }
       std::string short_lbl = dg_standalone::core::short_source_name(lbl);
       dg_standalone::core::log_warn("Unloaded suspicious script %s (state=%p)",
@@ -821,37 +894,55 @@ int lua_dg_require_wrapper(lua_State* L)
 void install_lua_state_guards(lua_State* L, std::string_view label)
 {
   if (!L || !has_lua_wrap_api() || !dg_standalone::core::is_enabled() || g_in_lua_guard) return;
+
+  std::string clean_label = strip_chunk_prefix(label);
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
-    if (g_guarded_states.size() > 512) g_guarded_states.clear();
-    if (!g_guarded_states.emplace(L, std::string(label)).second) {
+    if (g_guarded_states.size() > 512) {
+      g_guarded_states.clear();
+      g_early_probe_count.clear();
+      g_fully_guarded_states.clear();
+    }
+    bool fully = g_fully_guarded_states.count(L) > 0;
+    auto it = g_guarded_states.find(L);
+    if (fully && it != g_guarded_states.end() && !is_generic_state_label(it->second)) {
       cache_guarded_state(L);
       return;
     }
+    if (it == g_guarded_states.end() || (is_generic_state_label(it->second) && !is_generic_state_label(clean_label))) {
+      g_guarded_states[L] = clean_label;
+    }
   }
-  cache_guarded_state(L);
-  g_in_lua_guard = true;
 
+  g_in_lua_guard = true;
   if (g_lua.checkstack) g_lua.checkstack(L, 8);
   int saved_top = g_lua.gettop(L);
-  std::string resolved_label(label);
+
+  std::string resolved_label = clean_label;
   g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
   bool has_this_script = (g_lua.type(L, -1) == LUA_TFUNCTION);
   if (has_this_script && call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
-    int info_idx = g_lua.gettop(L);
-    g_lua.getfield(L, info_idx, "path");
-    if (g_lua.type(L, -1) == LUA_TSTRING) {
-      size_t plen = 0;
-      const char* ps = g_lua.tolstring(L, -1, &plen);
-      if (ps && plen > 0) resolved_label.assign(ps, plen);
-    }
-    std::lock_guard<std::mutex> lock(g_states_mutex);
-    g_guarded_states[L] = resolved_label;
-    g_script_states[resolved_label] = L;
-    g_script_states["@" + resolved_label] = L;
+    std::string script_path = read_script_info_label(L, g_lua.gettop(L));
+    if (!script_path.empty()) resolved_label = std::move(script_path);
   }
   g_lua.settop(L, saved_top);
+
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    auto it = g_guarded_states.find(L);
+    if (!is_generic_state_label(resolved_label)) {
+      g_guarded_states[L] = resolved_label;
+      g_script_states[resolved_label] = L;
+      g_script_states["@" + resolved_label] = L;
+    } else if (it != g_guarded_states.end() && !is_generic_state_label(it->second)) {
+      resolved_label = it->second;
+    }
+  }
+
   if (dg_standalone::core::is_lib_path(resolved_label) || dg_standalone::core::is_chunk_trusted(resolved_label, "")) {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    g_fully_guarded_states.insert(L);
+    cache_guarded_state(L);
     g_in_lua_guard = false;
     return;
   }
@@ -898,8 +989,10 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
     if (g_lua.getmetatable(L, LUA_GLOBALSINDEX) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
       g_lua.getfield(L, -1, "__newindex");
-      g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
-      g_lua.setfield(L, -2, "__newindex");
+      if (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_global_newindex) {
+        g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
+        g_lua.setfield(L, -2, "__newindex");
+      }
       g_lua.settop(L, saved_top);
     } else {
       g_lua.settop(L, saved_top);
@@ -913,8 +1006,25 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   g_in_lua_guard = false;
-  dg_standalone::core::log_info("Attached guards to %s (state=%p)",
-      resolved_label.c_str(), static_cast<void*>(L));
+
+  bool ready_to_finalize = has_this_script || has_ev || has_dlg || !is_generic_state_label(resolved_label);
+  int probes = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    if (!ready_to_finalize) {
+      probes = ++g_early_probe_count[L];
+      if (probes >= 128) ready_to_finalize = true;
+    }
+    if (ready_to_finalize) {
+      g_fully_guarded_states.insert(L);
+      g_early_probe_count.erase(L);
+      cache_guarded_state(L);
+    }
+  }
+  if (ready_to_finalize && !is_generic_state_label(resolved_label)) {
+    dg_standalone::core::log_info("Attached guards to %s (state=%p)",
+        resolved_label.c_str(), static_cast<void*>(L));
+  }
 }
 
 // ------ LuaJIT Hook Trampolines ------
@@ -1138,6 +1248,8 @@ void h_lua_close(lua_State* L)
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
     g_guarded_states.erase(L);
+    g_early_probe_count.erase(L);
+    g_fully_guarded_states.erase(L);
     g_pending_unload_states.erase(L);
     g_unloaded_states.erase(L);
     g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
