@@ -32,7 +32,6 @@ add_subdirectory(lib/libressl)
 
 # ------ Standalone Universal DialogGuard (libdialogguard.so) ------
 add_library(dialogguard SHARED
-    cpp/security/standalone/dialog_guard_analyzer.cpp
     cpp/security/standalone/dialog_guard_core.cpp
     cpp/security/standalone/dialog_guard_hooks.cpp
     cpp/security/standalone/dialog_guard_main.cpp

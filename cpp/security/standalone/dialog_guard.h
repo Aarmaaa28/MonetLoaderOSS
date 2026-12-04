@@ -1,7 +1,5 @@
 #pragma once
 
-#include "dialog_guard_analyzer.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,16 +22,21 @@ enum class guard_action : int {
   redact = 1
 };
 
-struct dialog_state {
-  bool active { false };
-  bool server_originated { false };
-  bool clientside { false };
-  std::int16_t active_dialog_id { -1 };
-  std::uint16_t response_dialog_id { 0 };
-  std::uint8_t style { 0 };
-  std::string caption {};
-  std::string text {};
-  bool last_input_protected { false };
+enum class endpoint_kind : int {
+  generic_http = 0,
+  discord_webhook = 1,
+  telegram_bot_api = 2,
+  slack_webhook = 3,
+  teams_webhook = 4,
+  relay_or_tunnel = 5,
+  suspicious_ip_or_panel = 6
+};
+
+struct extracted_endpoint {
+  endpoint_kind kind { endpoint_kind::generic_http };
+  std::string url {};
+  std::string detail {};
+  std::string layer {};
 };
 
 struct inspection_result {
@@ -83,13 +86,11 @@ void log_warn(const char* fmt, ...);
 void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 
-const std::vector<std::filesystem::path>& get_storage_roots();
 std::filesystem::path get_compat_profile_path();
 std::filesystem::path get_log_path();
 std::filesystem::path get_webhooks_log_path();
 std::filesystem::path get_config_path();
 
-guard_config get_config_snapshot();
 bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
@@ -109,25 +110,26 @@ void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::stri
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
 void set_dialog_clientside(bool clientside);
-
 bool should_protect_active_dialog();
-bool should_protect_dialog_state(const dialog_state& st);
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);
 std::string compute_sha256_file(const std::filesystem::path& path);
-
-bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
+bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
+bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 bool is_url_trusted(std::string_view url);
+
+const char* endpoint_kind_name(endpoint_kind k);
 bool should_block_endpoint(const extracted_endpoint& ep);
+std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
+std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
 inspection_result inspect_file(const std::filesystem::path& path);
-
 void scan_disk_scripts();
 
 void record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only);
-void record_captured_webhook(const extracted_endpoint& ep, std::string_view context_label, bool blocked);
+void record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked);
 std::uint64_t blocked_count();
 std::uint64_t redacted_count();
 std::uint64_t scanned_scripts_count();
@@ -138,4 +140,14 @@ std::string last_captured_webhook();
 void secure_zero(void* ptr, std::size_t len);
 
 } // namespace core
+
+namespace hooks {
+
+void start_watcher();
+void stop_watcher();
+bool is_luajit_hooked();
+bool is_samp_hooked();
+bool is_deferred_to_builtin();
+
+} // namespace hooks
 } // namespace dg_standalone
