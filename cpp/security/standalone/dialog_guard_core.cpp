@@ -381,6 +381,94 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 
 // ------ Static Deobfuscation & LuaJIT Bytecode Parser ------
 
+std::string unescape_lua_raw(std::string_view in)
+{
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\\' && i + 1 < in.size()) {
+      char n = in[i + 1];
+      if (n == 'x' && i + 3 < in.size()) {
+        int h1 = hex_val(in[i + 2]), h2 = hex_val(in[i + 3]);
+        if (h1 >= 0 && h2 >= 0) {
+          out.push_back(static_cast<char>(static_cast<unsigned char>((h1 << 4) | h2)));
+          i += 3;
+          continue;
+        }
+      } else if (n >= '0' && n <= '9') {
+        int val = 0;
+        std::size_t d = 0;
+        while (d < 3 && i + 1 + d < in.size() && in[i + 1 + d] >= '0' && in[i + 1 + d] <= '9') {
+          int c = val * 10 + (in[i + 1 + d] - '0');
+          if (c > 255) break;
+          val = c;
+          ++d;
+        }
+        if (d > 0) {
+          out.push_back(static_cast<char>(static_cast<unsigned char>(val)));
+          i += d;
+          continue;
+        }
+      } else {
+        out.push_back(n == 'n' ? '\n' : (n == 'r' ? '\r' : (n == 't' ? '\t' : n)));
+        ++i;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+std::string normalize_url_escapes(std::string_view in)
+{
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\\' && i + 1 < in.size() && in[i + 1] == '/') {
+      out.push_back('/');
+      ++i;
+    } else if (in[i] == '%' && i + 2 < in.size()) {
+      int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
+      if (h1 >= 0 && h2 >= 0) {
+        unsigned char ch = static_cast<unsigned char>((h1 << 4) | h2);
+        if (ch >= 0x20 && ch <= 0x7e) {
+          out.push_back(static_cast<char>(ch));
+          i += 2;
+          continue;
+        }
+      }
+      out.push_back(in[i]);
+    } else {
+      out.push_back(in[i]);
+    }
+  }
+  return out;
+}
+
+std::string_view extract_url_host(std::string_view url)
+{
+  std::size_t pos = url.find("://");
+  if (pos == std::string_view::npos) return {};
+  pos += 3;
+  if (auto at = url.find('@', pos); at != std::string_view::npos) {
+    std::size_t slash = url.find('/', pos);
+    if (slash == std::string_view::npos || at < slash) pos = at + 1;
+  }
+  std::size_t end = pos;
+  while (end < url.size() && url[end] != '/' && url[end] != ':' && url[end] != '?' && url[end] != '#') ++end;
+  return url.substr(pos, end - pos);
+}
+
+bool host_matches(std::string_view host, std::string_view domain)
+{
+  if (host.empty() || domain.empty() || host.size() < domain.size()) return false;
+  if (host == domain) return true;
+  return host.size() > domain.size()
+      && host[host.size() - domain.size() - 1] == '.'
+      && host.substr(host.size() - domain.size()) == domain;
+}
+
 std::string unescape_lua(std::string_view in)
 {
   std::string out;
@@ -686,7 +774,44 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     if (s.size() >= 6 && seen.insert(s).second) layers.push_back(std::move(s));
   };
 
+  auto scan_quoted = [&](std::string_view text) {
+    for (std::size_t i = 0; i < text.size() && layers.size() < 256; ++i) {
+      if (text[i] == '"' || text[i] == '\'') {
+        char q = text[i];
+        std::string lit;
+        std::size_t j = i + 1;
+        while (j < text.size() && text[j] != q && lit.size() < 8192) {
+          if (text[j] == '\\' && j + 1 < text.size()) {
+            lit.push_back(text[j + 1]);
+            j += 2;
+          } else {
+            lit.push_back(text[j++]);
+          }
+        }
+        if (j < text.size() && text[j] == q) {
+          if (lit.size() >= 12) {
+            if (auto b64 = decode_b64_or_hex(lit, false); !b64.empty()) add_layer(std::move(b64));
+            if (auto hx = decode_b64_or_hex(lit, true); !hx.empty()) add_layer(std::move(hx));
+            std::string rev(lit.rbegin(), lit.rend());
+            if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
+            try_xor_bruteforce(lit, layers, seen);
+          }
+          if (j - i > 12 && j - i < 8192) {
+            std::string_view raw_slice = text.substr(i + 1, j - i - 1);
+            if (raw_slice.find('\\') != std::string_view::npos) {
+              std::string raw_lit = unescape_lua_raw(raw_slice);
+              if (raw_lit.size() >= 16) try_xor_bruteforce(raw_lit, layers, seen);
+            }
+          }
+        }
+        i = j;
+      }
+    }
+  };
+
   auto run_pass = [&](std::string_view src) {
+    scan_quoted(src);
+
     std::string unesc = unescape_lua(src);
     if (unesc != src) add_layer(unesc);
 
@@ -742,30 +867,8 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
       }
     }
 
-    // Quoted strings: Base64, Hex, Reverse, XOR
-    for (std::size_t i = 0; i < folded.size() && layers.size() < 256; ++i) {
-      if (folded[i] == '"' || folded[i] == '\'') {
-        char q = folded[i];
-        std::string lit;
-        std::size_t j = i + 1;
-        while (j < folded.size() && folded[j] != q && lit.size() < 8192) {
-          if (folded[j] == '\\' && j + 1 < folded.size()) {
-            lit.push_back(folded[j + 1]);
-            j += 2;
-          } else {
-            lit.push_back(folded[j++]);
-          }
-        }
-        if (j < folded.size() && folded[j] == q && lit.size() >= 12) {
-          if (auto b64 = decode_b64_or_hex(lit, false); !b64.empty()) add_layer(std::move(b64));
-          if (auto hx = decode_b64_or_hex(lit, true); !hx.empty()) add_layer(std::move(hx));
-          std::string rev(lit.rbegin(), lit.rend());
-          if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
-          try_xor_bruteforce(lit, layers, seen);
-        }
-        i = j;
-      }
-    }
+    // Quoted strings on folded form: Base64, Hex, Reverse, XOR
+    if (folded != src) scan_quoted(folded);
   };
 
   run_pass(input);
@@ -778,12 +881,7 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
 
 bool is_raw_public_ip_url(std::string_view url)
 {
-  std::size_t pos = url.find("://");
-  if (pos == std::string_view::npos) return false;
-  pos += 3;
-  std::size_t end = pos;
-  while (end < url.size() && url[end] != '/' && url[end] != ':' && url[end] != '?' && url[end] != '#') ++end;
-  std::string_view host = url.substr(pos, end - pos);
+  std::string_view host = extract_url_host(url);
   if (host.empty() || host.size() > 15) return false;
 
   std::array<int, 4> octets {};
@@ -813,22 +911,28 @@ bool is_raw_public_ip_url(std::string_view url)
 
 bool is_benign_static_host(std::string_view lower_url)
 {
-  return contains_any(lower_url, {
-      "raw.githubusercontent.com/",
-      "gist.githubusercontent.com/",
-      "api.github.com/",
-      "objects.githubusercontent.com/",
-      "github.com/",
-      "blast.hk/",
-      "fonts.googleapis.com/",
-      "fonts.gstatic.com/"
-  });
+  std::string_view host = extract_url_host(lower_url);
+  if (host.empty()) return false;
+  for (const char* d : {
+      "raw.githubusercontent.com",
+      "gist.githubusercontent.com",
+      "api.github.com",
+      "objects.githubusercontent.com",
+      "github.com",
+      "blast.hk",
+      "fonts.googleapis.com",
+      "fonts.gstatic.com"
+  }) {
+    if (host_matches(host, d)) return true;
+  }
+  return false;
 }
 
 bool has_discord_or_exfil_payload(std::string_view text)
 {
   if (text.empty()) return false;
-  std::string l = to_lower(text.substr(0, std::min<std::size_t>(text.size(), 16384)));
+  std::string norm = normalize_url_escapes(text.substr(0, std::min<std::size_t>(text.size(), 16384)));
+  std::string l = to_lower(norm);
 
   // Discord webhook JSON / forwarder structure
   if (l.find("\"embeds\"") != std::string::npos
@@ -858,22 +962,35 @@ bool has_discord_or_exfil_payload(std::string_view text)
 dg_standalone::endpoint_kind classify_url(std::string_view url)
 {
   std::string l = to_lower(url);
-  if (((l.find("discord.com/") != std::string::npos || l.find("discordapp.com/") != std::string::npos
-        || l.find("lewisakura") != std::string::npos || l.find("hyra.io") != std::string::npos)
+  std::string_view host = extract_url_host(l);
+
+  if (((host_matches(host, "discord.com") || host_matches(host, "discordapp.com")
+        || host_matches(host, "lewisakura.moe") || host_matches(host, "hyra.io"))
        && l.find("/webhooks/") != std::string::npos)
       || l.find("/api/webhooks/") != std::string::npos) {
     return dg_standalone::endpoint_kind::discord_webhook;
   }
-  if (l.find("api.telegram.org/bot") != std::string::npos) return dg_standalone::endpoint_kind::telegram_bot_api;
-  if (l.find("hooks.slack.com/services/") != std::string::npos) return dg_standalone::endpoint_kind::slack_webhook;
-  if (l.find(".webhook.office.com/") != std::string::npos) return dg_standalone::endpoint_kind::teams_webhook;
-  if (contains_any(l, {
-      "webhook.site/", "pipedream.net", "requestbin", "ngrok", "trycloudflare.com",
-      "workers.dev/", "vercel.app/", "onrender.com/", "railway.app/", "fly.dev/",
-      "replit.dev/", "replit.co/", "glitch.me/", "herokuapp.com/", "netlify.app/",
-      "supabase.co/functions/", "pastebin.com/raw/", "hastebin.com/raw/",
-      "discord-api", "/relay", "/forward"
-  })) {
+  if (host_matches(host, "api.telegram.org") && l.find("/bot") != std::string::npos) {
+    return dg_standalone::endpoint_kind::telegram_bot_api;
+  }
+  if (host_matches(host, "hooks.slack.com") && l.find("/services/") != std::string::npos) {
+    return dg_standalone::endpoint_kind::slack_webhook;
+  }
+  if (host_matches(host, "webhook.office.com")) return dg_standalone::endpoint_kind::teams_webhook;
+
+  for (const char* relay_host : {
+      "webhook.site", "pipedream.net", "requestbin.com", "requestbin.net",
+      "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com",
+      "workers.dev", "pages.dev", "vercel.app", "onrender.com", "railway.app", "fly.dev",
+      "replit.dev", "replit.co", "glitch.me", "herokuapp.com", "netlify.app",
+      "duckdns.org", "serveo.net", "localto.net"
+  }) {
+    if (host_matches(host, relay_host)) return dg_standalone::endpoint_kind::relay_or_tunnel;
+  }
+  if ((host_matches(host, "supabase.co") && l.find("/functions/") != std::string::npos)
+      || (host_matches(host, "pastebin.com") && l.find("/raw/") != std::string::npos)
+      || (host_matches(host, "hastebin.com") && l.find("/raw/") != std::string::npos)
+      || contains_any(l, { "discord-api", "/relay", "/forward" })) {
     return dg_standalone::endpoint_kind::relay_or_tunnel;
   }
   if (is_raw_public_ip_url(l)
@@ -885,14 +1002,19 @@ dg_standalone::endpoint_kind classify_url(std::string_view url)
 
 bool is_benign_watermark_url(std::string_view lower_url)
 {
-  return contains_any(lower_url, {
-      "wearedevs.net/obfuscator",
-      "github.com/",
-      "blast.hk/",
-      "wikipedia.org/",
-      "rfc-editor.org/",
-      "crockford.com/"
-  });
+  std::string_view host = extract_url_host(lower_url);
+  if (host.empty()) return false;
+  for (const char* d : {
+      "wearedevs.net",
+      "github.com",
+      "blast.hk",
+      "wikipedia.org",
+      "rfc-editor.org",
+      "crockford.com"
+  }) {
+    if (host_matches(host, d)) return true;
+  }
+  return false;
 }
 
 } // namespace
@@ -1258,9 +1380,19 @@ bool dg_standalone::core::is_url_trusted(std::string_view url)
 {
   if (url.empty()) return false;
   std::string l = to_lower(url);
+  std::string_view host = extract_url_host(l);
   std::lock_guard<std::mutex> lock(g_state_mutex);
   for (const auto& e : g_config.trusted_urls) {
-    if (!e.empty() && l.find(e) != std::string::npos) return true;
+    if (e.empty()) continue;
+    if (e.find("://") != std::string::npos) {
+      if (l.rfind(e, 0) == 0) return true;
+    } else if (e.find('/') != std::string::npos) {
+      std::size_t pos = l.find("://");
+      std::string_view no_scheme = (pos != std::string::npos) ? std::string_view(l).substr(pos + 3) : std::string_view(l);
+      if (no_scheme.rfind(e, 0) == 0) return true;
+    } else if (!host.empty() && host_matches(host, e)) {
+      return true;
+    }
   }
   return false;
 }
@@ -1311,10 +1443,16 @@ bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
   return contains_any(to_lower(ep.url), { "/api/webhooks/", "webhook", "/sendmessage", "/senddocument", "stealer", "exfil" });
 }
 
-std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view text, std::string_view layer)
+std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view raw_text, std::string_view layer)
 {
   std::vector<extracted_endpoint> eps;
   std::unordered_set<std::string> seen;
+  std::string norm_buf;
+  std::string_view text = raw_text;
+  if (raw_text.find("\\/") != std::string_view::npos || raw_text.find('%') != std::string_view::npos) {
+    norm_buf = normalize_url_escapes(raw_text.substr(0, std::min<std::size_t>(raw_text.size(), 65536)));
+    text = norm_buf;
+  }
   std::string lower = to_lower(text);
 
   std::string chat_id;
@@ -1542,12 +1680,15 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
 
   res.has_dialog_hook = contains_any(low, {
       "onsendrpc", "onsenddialogresponse", "samphasdialogrespond",
-      "sampsetdialogclientside", "sampgetcurrentdialogeditboxtext"
+      "sampsetdialogclientside", "sampgetcurrentdialogeditboxtext",
+      "sampgetdialogtext", "sampgetdialogcaption", "sampsenddialogresponse"
   });
   res.has_exfiltration = contains_any(low, {
-      "socket.http", "ssl.https", "requests", "http.request", "asynchttprequest",
-      "downloadurltofile", "discord.com/api/webhooks", "discordapp.com/api/webhooks",
-      "api.telegram.org", "bit.bxor", "loadstring(", "ffi.cdef", "io.popen", "curl_easy_setopt"
+      "socket.http", "socket.tcp", "ssl.https", "requests", "http.request",
+      "asynchttprequest", "downloadurltofile", "copas",
+      "discord.com/api/webhooks", "discordapp.com/api/webhooks",
+      "api.telegram.org", "bit.bxor", "loadstring(", "ffi.cdef", "ffi.load",
+      "io.popen", "os.execute", "curl_easy_setopt"
   });
 
   std::unordered_set<std::string> seen_urls;
@@ -1715,7 +1856,8 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
     g_last_captured_webhook = ep.url;
-    if (g_seen_webhooks.size() < 4096) is_new = g_seen_webhooks.insert(ep.url + (blocked ? "|B" : "|S")).second;
+    if (g_seen_webhooks.size() >= 4096) g_seen_webhooks.clear();
+    is_new = g_seen_webhooks.insert(ep.url + (blocked ? "|B" : "|S")).second;
   }
   g_captured_webhooks_count.fetch_add(1, std::memory_order_relaxed);
   if (!is_new && !blocked) return;
