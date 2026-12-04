@@ -56,6 +56,7 @@ struct {
   std::uint8_t style { 0 };
   std::string caption {};
   std::string text {};
+  std::chrono::steady_clock::time_point last_sensitive_at {};
 } g_dialog {};
 
 std::atomic<bool> g_samp_tracker_active { false };
@@ -775,6 +776,85 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
   }
 }
 
+bool is_raw_public_ip_url(std::string_view url)
+{
+  std::size_t pos = url.find("://");
+  if (pos == std::string_view::npos) return false;
+  pos += 3;
+  std::size_t end = pos;
+  while (end < url.size() && url[end] != '/' && url[end] != ':' && url[end] != '?' && url[end] != '#') ++end;
+  std::string_view host = url.substr(pos, end - pos);
+  if (host.empty() || host.size() > 15) return false;
+
+  std::array<int, 4> octets {};
+  int idx = 0, val = 0, digits = 0;
+  for (char c : host) {
+    if (c >= '0' && c <= '9') {
+      val = val * 10 + (c - '0');
+      if (val > 255 || ++digits > 3) return false;
+    } else if (c == '.') {
+      if (digits == 0 || idx >= 3) return false;
+      octets[idx++] = val;
+      val = 0;
+      digits = 0;
+    } else {
+      return false;
+    }
+  }
+  if (idx != 3 || digits == 0) return false;
+  octets[3] = val;
+
+  if (octets[0] == 0 || octets[0] == 10 || octets[0] == 127) return false;
+  if (octets[0] == 169 && octets[1] == 254) return false;
+  if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) return false;
+  if (octets[0] == 192 && octets[1] == 168) return false;
+  return true;
+}
+
+bool is_benign_static_host(std::string_view lower_url)
+{
+  return contains_any(lower_url, {
+      "raw.githubusercontent.com/",
+      "gist.githubusercontent.com/",
+      "api.github.com/",
+      "objects.githubusercontent.com/",
+      "github.com/",
+      "blast.hk/",
+      "fonts.googleapis.com/",
+      "fonts.gstatic.com/"
+  });
+}
+
+bool has_discord_or_exfil_payload(std::string_view text)
+{
+  if (text.empty()) return false;
+  std::string l = to_lower(text.substr(0, std::min<std::size_t>(text.size(), 16384)));
+
+  // Discord webhook JSON / forwarder structure
+  if (l.find("\"embeds\"") != std::string::npos
+      && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"" })) {
+    return true;
+  }
+  if (l.find("\"username\"") != std::string::npos && l.find("\"content\"") != std::string::npos
+      && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"" })) {
+    return true;
+  }
+  if (contains_any(l, { "\"webhook_url\"", "\"webhookurl\"", "\"hook_url\"", "\"discord_webhook\"", "webhook_url=", "discord_webhook=" })) {
+    return true;
+  }
+  if (l.find("\"parse_mode\"") != std::string::npos && contains_any(l, { "\"chat_id\"", "\"text\"" })) {
+    return true;
+  }
+
+  // Explicit credential / SA-MP dialog exfiltration payload
+  if (contains_any(l, { "\"password\"", "password=", "\"passwd\"", "passwd=", "\"sandi\"", "sandi=", "\"parol\"", "parol=" })) {
+    return true;
+  }
+  bool has_samp_ctx = contains_any(l, { "dialog", "editbox", "samp", "nick", "server_ip", "serverip", "monetloader" });
+  bool has_cred = contains_any(l, { "password", "passwd", "sandi", "kata sandi", "pin", "otp", "token", "parol" });
+  return has_samp_ctx && has_cred;
+}
+
 dg_standalone::endpoint_kind classify_url(std::string_view url)
 {
   std::string l = to_lower(url);
@@ -787,10 +867,17 @@ dg_standalone::endpoint_kind classify_url(std::string_view url)
   if (l.find("api.telegram.org/bot") != std::string::npos) return dg_standalone::endpoint_kind::telegram_bot_api;
   if (l.find("hooks.slack.com/services/") != std::string::npos) return dg_standalone::endpoint_kind::slack_webhook;
   if (l.find(".webhook.office.com/") != std::string::npos) return dg_standalone::endpoint_kind::teams_webhook;
-  if (contains_any(l, { "webhook.site/", "pipedream.net", "requestbin", "ngrok", "trycloudflare.com", "pastebin.com/raw/", "hastebin.com/raw/" })) {
+  if (contains_any(l, {
+      "webhook.site/", "pipedream.net", "requestbin", "ngrok", "trycloudflare.com",
+      "workers.dev/", "vercel.app/", "onrender.com/", "railway.app/", "fly.dev/",
+      "replit.dev/", "replit.co/", "glitch.me/", "herokuapp.com/", "netlify.app/",
+      "supabase.co/functions/", "pastebin.com/raw/", "hastebin.com/raw/",
+      "discord-api", "/relay", "/forward"
+  })) {
     return dg_standalone::endpoint_kind::relay_or_tunnel;
   }
-  if (contains_any(l, { "stealer", "exfil", "/gate.php", "/panel/", "/log.php" })) {
+  if (is_raw_public_ip_url(l)
+      || contains_any(l, { "stealer", "exfil", "/gate.php", "/panel/", "/log.php", "/api/log", "/api/send", "/api/discord", "/api/telegram" })) {
     return dg_standalone::endpoint_kind::suspicious_ip_or_panel;
   }
   return dg_standalone::endpoint_kind::generic_http;
@@ -1022,11 +1109,15 @@ void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uin
   g_dialog.style = style;
   g_dialog.caption = std::move(caption);
   g_dialog.text = std::move(text);
+  g_dialog.last_sensitive_at = std::chrono::steady_clock::now();
 }
 
 void dg_standalone::core::on_server_hide_dialog()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
+  if (g_dialog.active && g_dialog.server_originated) {
+    g_dialog.last_sensitive_at = std::chrono::steady_clock::now();
+  }
   g_dialog.active = false;
   g_dialog.server_originated = false;
   g_dialog.active_dialog_id = -1;
@@ -1038,10 +1129,22 @@ void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   g_dialog.response_dialog_id = dialog_id;
+  if (g_dialog.active && g_dialog.server_originated) {
+    g_dialog.last_sensitive_at = std::chrono::steady_clock::now();
+  }
   if (g_dialog.active && g_dialog.active_dialog_id == static_cast<std::int16_t>(dialog_id)) {
     g_dialog.active = false;
     g_dialog.server_originated = false;
   }
+}
+
+bool dg_standalone::core::is_dialog_window_hot()
+{
+  if (should_protect_active_dialog()) return true;
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
+  if (g_dialog.last_sensitive_at.time_since_epoch().count() == 0) return false;
+  return (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20);
 }
 
 bool dg_standalone::core::should_protect_active_dialog()
@@ -1184,7 +1287,7 @@ const char* dg_standalone::core::endpoint_display_name(endpoint_kind k)
     case endpoint_kind::telegram_bot_api: return "Telegram bot";
     case endpoint_kind::slack_webhook: return "Slack webhook";
     case endpoint_kind::teams_webhook: return "Teams webhook";
-    case endpoint_kind::relay_or_tunnel: return "webhook relay";
+    case endpoint_kind::relay_or_tunnel: return "relay API";
     case endpoint_kind::suspicious_ip_or_panel: return "suspicious endpoint";
   }
   return "HTTP request";
@@ -1279,22 +1382,85 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endp
   return eps;
 }
 
+std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http_request(
+    std::string_view url, std::string_view method, std::string_view body_or_headers,
+    bool caller_tainted, bool is_tls, std::string_view layer)
+{
+  (void)is_tls;
+  std::vector<extracted_endpoint> out;
+  std::unordered_set<std::string> seen;
+
+  auto push_ep = [&](extracted_endpoint ep) {
+    if (ep.url.empty()) return;
+    for (auto& existing : out) {
+      if (existing.url == ep.url) {
+        if (existing.kind == endpoint_kind::generic_http && ep.kind != endpoint_kind::generic_http) {
+          existing.kind = ep.kind;
+          if (!ep.detail.empty()) existing.detail = std::move(ep.detail);
+        }
+        return;
+      }
+    }
+    if (seen.insert(ep.url).second) out.push_back(std::move(ep));
+  };
+
+  for (auto& ep : extract_endpoints(url, layer)) {
+    if (ep.kind != endpoint_kind::generic_http) push_ep(std::move(ep));
+  }
+  for (auto& ep : extract_endpoints(body_or_headers, layer)) {
+    if (ep.kind != endpoint_kind::generic_http) {
+      if (ep.detail.empty() && !url.empty()) ep.detail = "via=" + std::string(url);
+      push_ep(std::move(ep));
+    }
+  }
+
+  if (!url.empty()) {
+    endpoint_kind kind = classify_url(url);
+    std::string detail;
+    std::string low_url = to_lower(url);
+    std::string low_method = to_lower(method);
+    bool is_write = (low_method == "post" || low_method == "put" || low_method == "patch");
+
+    if (kind == endpoint_kind::generic_http && !is_url_trusted(url)) {
+      if (has_discord_or_exfil_payload(body_or_headers) || has_discord_or_exfil_payload(url)) {
+        kind = endpoint_kind::relay_or_tunnel;
+        detail = "exfil_payload";
+      } else if (!is_benign_static_host(low_url) && (caller_tainted || is_dialog_window_hot())
+                 && (is_write || url.find('?') != std::string_view::npos || !body_or_headers.empty())) {
+        kind = endpoint_kind::relay_or_tunnel;
+        detail = caller_tainted ? "tainted_script_http" : "active_dialog_http";
+      }
+    }
+
+    if (kind != endpoint_kind::generic_http || is_write) {
+      push_ep({ kind, std::string(url), std::move(detail), std::string(layer) });
+    }
+  } else if (out.empty() && has_discord_or_exfil_payload(body_or_headers)) {
+    push_ep({ endpoint_kind::relay_or_tunnel, std::string("unknown://http-relay"), "exfil_payload", std::string(layer) });
+  }
+
+  return out;
+}
+
 std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http_payload(
-    std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer)
+    std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer, bool caller_tainted)
 {
   std::vector<extracted_endpoint> out;
   std::unordered_set<std::string> seen;
 
   auto push_ep = [&](extracted_endpoint ep) {
-    if (seen.insert(ep.url).second) out.push_back(std::move(ep));
+    if (!ep.url.empty() && seen.insert(ep.url).second) out.push_back(std::move(ep));
   };
 
+  std::string method, full_url;
+  std::string_view body_or_headers = payload;
   std::size_t eol = payload.find('\n');
   if (eol != std::string_view::npos) {
     std::string_view line = payload.substr(0, eol);
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     std::size_t sp1 = line.find(' '), sp2 = (sp1 != std::string_view::npos) ? line.find(' ', sp1 + 1) : std::string_view::npos;
     if (sp1 != std::string_view::npos && sp2 != std::string_view::npos && sp2 > sp1 + 1) {
+      method.assign(line.substr(0, sp1));
       std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
       std::string host;
       std::string low = to_lower(payload.substr(0, std::min<std::size_t>(payload.size(), 4096)));
@@ -1308,7 +1474,6 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
         host.assign(fallback_host);
       }
 
-      std::string full_url;
       if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
         full_url.assign(target);
       } else if (!host.empty()) {
@@ -1318,14 +1483,13 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
       } else if (to_lower(target).rfind("/bot", 0) == 0 && target.find(":AA") != std::string_view::npos) {
         full_url = "https://api.telegram.org" + std::string(target);
       }
-
-      if (!full_url.empty()) {
-        push_ep({ classify_url(full_url), std::move(full_url), {}, std::string(layer) });
-      }
+      body_or_headers = payload.substr(eol + 1);
     }
   }
 
-  for (auto& ep : extract_endpoints(payload, layer)) push_ep(std::move(ep));
+  for (auto& ep : analyze_http_request(full_url, method, body_or_headers, caller_tainted, is_tls, layer)) {
+    push_ep(std::move(ep));
+  }
   return out;
 }
 
@@ -1585,7 +1749,9 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
   const bool high_risk = (ep.kind == endpoint_kind::discord_webhook
       || ep.kind == endpoint_kind::telegram_bot_api
       || ep.kind == endpoint_kind::slack_webhook
-      || ep.kind == endpoint_kind::teams_webhook);
+      || ep.kind == endpoint_kind::teams_webhook
+      || ep.kind == endpoint_kind::relay_or_tunnel
+      || ep.kind == endpoint_kind::suspicious_ip_or_panel);
   if (blocked || high_risk) {
     char toast_buf[140];
     std::snprintf(toast_buf, sizeof(toast_buf),

@@ -95,6 +95,7 @@ struct {
   void (*createtable)(lua_State*, int, int) = nullptr;
   int (*getmetatable)(lua_State*, int) = nullptr;
   int (*setmetatable)(lua_State*, int) = nullptr;
+  int (*next)(lua_State*, int) = nullptr;
   int (*pcall)(lua_State*, int, int, int) = nullptr;
   void (*call)(lua_State*, int, int) = nullptr;
   int (*resume)(lua_State*, int) = nullptr;
@@ -105,6 +106,8 @@ std::mutex g_states_mutex;
 std::unordered_map<lua_State*, std::string> g_guarded_states;
 std::unordered_map<lua_State*, int> g_early_probe_count;
 std::unordered_set<lua_State*> g_fully_guarded_states;
+std::unordered_set<lua_State*> g_tainted_states;
+std::unordered_set<std::string> g_tainted_labels;
 std::unordered_map<std::string, lua_State*> g_script_states;
 std::unordered_set<lua_State*> g_pending_unload_states;
 std::unordered_set<lua_State*> g_unloaded_states;
@@ -227,6 +230,29 @@ std::string get_state_label(lua_State* L)
     if (!resolved.empty()) return resolved;
   }
   return cached.empty() ? std::string("unknown script") : cached;
+}
+
+void mark_state_tainted(lua_State* L)
+{
+  if (!L) return;
+  std::lock_guard<std::mutex> lock(g_states_mutex);
+  if (g_tainted_states.size() > 512) g_tainted_states.clear();
+  g_tainted_states.insert(L);
+  if (auto it = g_guarded_states.find(L); it != g_guarded_states.end() && !is_generic_state_label(it->second)) {
+    if (g_tainted_labels.size() > 512) g_tainted_labels.clear();
+    g_tainted_labels.insert(it->second);
+  }
+}
+
+bool is_state_tainted(lua_State* L)
+{
+  if (!L) return false;
+  std::lock_guard<std::mutex> lock(g_states_mutex);
+  if (g_tainted_states.count(L) > 0) return true;
+  if (auto it = g_guarded_states.find(L); it != g_guarded_states.end() && !is_generic_state_label(it->second)) {
+    return g_tainted_labels.count(it->second) > 0;
+  }
+  return false;
 }
 
 bool is_samp_ready_lua(lua_State* L, int saved_top)
@@ -373,6 +399,7 @@ void flush_pending_unload(lua_State* L)
 
 int lua_dg_sampHasDialogRespond(lua_State* L)
 {
+  mark_state_tainted(L);
   if (dg_standalone::core::should_protect_active_dialog() && dg_standalone::core::protect_dialog_apis()) {
     lua_Integer did = g_lua.gettop(L) >= 1 ? g_lua.tointeger(L, 1) : 0;
     dg_standalone::core::record_blocked_event(get_state_label(L), static_cast<std::uint16_t>(did), false);
@@ -399,6 +426,7 @@ int lua_dg_sampHasDialogRespond(lua_State* L)
 
 int lua_dg_sampSetDialogClientside(lua_State* L)
 {
+  mark_state_tainted(L);
   if (g_lua.gettop(L) >= 1 && g_lua.toboolean(L, 1) != 0
       && dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
@@ -414,6 +442,7 @@ int lua_dg_sampSetDialogClientside(lua_State* L)
 
 int lua_dg_sampGetCurrentDialogEditboxText(lua_State* L)
 {
+  mark_state_tainted(L);
   if (dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
     flush_pending_samp_messages(L);
@@ -489,17 +518,19 @@ bool call_sanitized_onSendRpc(lua_State* L, int orig_fn_idx, int rpc_id, int nar
 int lua_dg_onSendRpc_wrapper(lua_State* L)
 {
   int nargs = g_lua.gettop(L);
-  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_DialogResponse
-      && dg_standalone::core::should_protect_active_dialog()) {
-    if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
-      dg_standalone::core::record_blocked_event(get_state_label(L), 0, true);
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_DialogResponse) {
+    mark_state_tainted(L);
+    if (dg_standalone::core::should_protect_active_dialog()) {
+      if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
+        dg_standalone::core::record_blocked_event(get_state_label(L), 0, true);
+        flush_pending_samp_messages(L);
+        call_sanitized_onSendRpc(L, lua_upvalueindex(1), RakNet::RPC_DialogResponse, nargs);
+        return 0;
+      }
+      dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
       flush_pending_samp_messages(L);
-      call_sanitized_onSendRpc(L, lua_upvalueindex(1), RakNet::RPC_DialogResponse, nargs);
       return 0;
     }
-    dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
-    flush_pending_samp_messages(L);
-    return 0;
   }
 
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -562,47 +593,141 @@ int lua_dg_global_newindex(lua_State* L)
   return 0;
 }
 
-bool check_and_record_url(lua_State* L, std::string_view raw, std::string_view layer)
+void append_capped(std::string& dst, std::string_view s, std::size_t cap = 16384)
 {
-  if (raw.empty()) return false;
-  auto eps = dg_standalone::core::extract_endpoints(raw, layer);
-  if (eps.empty() && (raw.find("http://") != std::string_view::npos || raw.find("https://") != std::string_view::npos)) {
-    eps.push_back({ dg_standalone::endpoint_kind::generic_http, std::string(raw), {}, std::string(layer) });
-  }
-  bool block = false;
-  std::string label = get_state_label(L);
-  for (const auto& ep : eps) {
-    bool blk = dg_standalone::core::should_block_endpoint(ep);
-    if (dg_standalone::core::capture_webhooks() || blk) {
-      dg_standalone::core::record_captured_webhook(ep, label, blk);
+  if (s.empty() || dst.size() >= cap) return;
+  if (!dst.empty()) dst.push_back('\n');
+  std::size_t take = std::min(s.size(), cap - dst.size());
+  dst.append(s.data(), take);
+}
+
+void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::string& url_out, std::string& method_out, std::string& payload_out)
+{
+  if (depth > 3 || budget <= 0 || payload_out.size() >= 16384) return;
+  int abs_idx = (idx < 0) ? (g_lua.gettop(L) + idx + 1) : idx;
+  int t = g_lua.type(L, abs_idx);
+  if (t == LUA_TSTRING) {
+    size_t len = 0;
+    const char* s = g_lua.tolstring(L, abs_idx, &len);
+    if (s && len > 0) {
+      std::string_view sv(s, len);
+      if (url_out.empty() && (sv.rfind("http://", 0) == 0 || sv.rfind("https://", 0) == 0)) {
+        url_out.assign(sv.substr(0, std::min<std::size_t>(sv.size(), 4096)));
+      } else if (method_out.empty() && (sv == "POST" || sv == "GET" || sv == "PUT" || sv == "PATCH" || sv == "DELETE" || sv == "post" || sv == "get")) {
+        method_out.assign(sv);
+      } else {
+        append_capped(payload_out, sv);
+      }
     }
-    if (blk) block = true;
+    return;
   }
-  return block;
+  if (t != LUA_TTABLE) return;
+
+  int base = g_lua.gettop(L);
+  auto check_key = [&](const char* key, bool is_url, bool is_method) {
+    g_lua.getfield(L, abs_idx, key);
+    if (g_lua.type(L, -1) == LUA_TSTRING) {
+      size_t len = 0;
+      const char* s = g_lua.tolstring(L, -1, &len);
+      if (s && len > 0) {
+        if (is_url && url_out.empty()) url_out.assign(s, std::min<std::size_t>(len, 4096));
+        else if (is_method && method_out.empty()) method_out.assign(s, std::min<std::size_t>(len, 16));
+        else append_capped(payload_out, std::string_view(s, len));
+      }
+    } else if (g_lua.type(L, -1) == LUA_TTABLE) {
+      collect_lua_http_arg(L, -1, depth + 1, budget, url_out, method_out, payload_out);
+    }
+    g_lua.settop(L, base);
+  };
+
+  check_key("url", true, false);
+  check_key("uri", true, false);
+  check_key("method", false, true);
+
+  if (g_lua.next) {
+    if (g_lua.checkstack) g_lua.checkstack(L, 4);
+    g_lua.pushnil(L);
+    while (budget > 0 && payload_out.size() < 16384 && g_lua.next(L, abs_idx) != 0) {
+      --budget;
+      int val_idx = g_lua.gettop(L);
+      int key_idx = val_idx - 1;
+      if (g_lua.type(L, key_idx) == LUA_TSTRING) {
+        size_t klen = 0;
+        const char* ks = g_lua.tolstring(L, key_idx, &klen);
+        if (ks && klen > 0) {
+          std::string_view ksv(ks, klen);
+          if ((ksv == "data" || ksv == "body" || ksv == "json" || ksv == "params") && method_out.empty()) {
+            method_out = "POST";
+          }
+          if (g_lua.type(L, val_idx) == LUA_TSTRING) {
+            size_t vlen = 0;
+            const char* vs = g_lua.tolstring(L, val_idx, &vlen);
+            if (vs && vlen > 0) {
+              if ((ksv == "url" || ksv == "uri") && url_out.empty()) {
+                url_out.assign(vs, std::min<std::size_t>(vlen, 4096));
+              } else if (ksv == "method" && method_out.empty()) {
+                method_out.assign(vs, std::min<std::size_t>(vlen, 16));
+              } else {
+                append_capped(payload_out, std::string(ksv) + "=" + std::string(vs, std::min<std::size_t>(vlen, 8192)));
+              }
+            }
+          } else if (g_lua.type(L, val_idx) == LUA_TTABLE) {
+            append_capped(payload_out, ksv);
+            collect_lua_http_arg(L, val_idx, depth + 1, budget, url_out, method_out, payload_out);
+          }
+        }
+      } else {
+        if (g_lua.type(L, val_idx) == LUA_TSTRING) {
+          size_t vlen = 0;
+          const char* vs = g_lua.tolstring(L, val_idx, &vlen);
+          if (vs && vlen > 0) {
+            if (url_out.empty() && (std::string_view(vs, vlen).rfind("http://", 0) == 0 || std::string_view(vs, vlen).rfind("https://", 0) == 0)) {
+              url_out.assign(vs, std::min<std::size_t>(vlen, 4096));
+            } else {
+              append_capped(payload_out, std::string_view(vs, vlen));
+            }
+          }
+        } else if (g_lua.type(L, val_idx) == LUA_TTABLE) {
+          collect_lua_http_arg(L, val_idx, depth + 1, budget, url_out, method_out, payload_out);
+        }
+      }
+      g_lua.settop(L, key_idx);
+    }
+  } else {
+    for (const char* k : { "data", "body", "json", "params", "headers" }) check_key(k, false, false);
+    if (g_lua.rawgeti) {
+      for (int arr_i : { 1, 2 }) {
+        g_lua.rawgeti(L, abs_idx, arr_i);
+        collect_lua_http_arg(L, -1, depth + 1, budget, url_out, method_out, payload_out);
+        g_lua.settop(L, base);
+      }
+    }
+  }
+  g_lua.settop(L, base);
 }
 
 int lua_dg_http_fn_wrapper(lua_State* L)
 {
   int nargs = g_lua.gettop(L);
-  int saved_top = nargs;
+  std::string url, method, payload;
+  int budget = 48;
+
+  for (int idx = 1; idx <= std::min(nargs, 4); ++idx) {
+    collect_lua_http_arg(L, idx, 0, budget, url, method, payload);
+  }
+  if (method.empty() && !payload.empty()) method = "POST";
+
   bool should_block = false;
-
-  auto check_str = [&](int idx) {
-    if (g_lua.type(L, idx) == LUA_TSTRING) {
-      size_t len = 0;
-      const char* s = g_lua.tolstring(L, idx, &len);
-      if (s && len > 0 && check_and_record_url(L, std::string_view(s, len), "lua_http")) should_block = true;
-    }
-  };
-
-  for (int idx = 1; idx <= std::min(nargs, 3); ++idx) {
-    int t = g_lua.type(L, idx);
-    if (t == LUA_TSTRING) {
-      check_str(idx);
-    } else if (t == LUA_TTABLE) {
-      g_lua.getfield(L, idx, "url"); check_str(-1); g_lua.settop(L, saved_top);
-      g_lua.getfield(L, idx, "uri"); check_str(-1); g_lua.settop(L, saved_top);
-      if (g_lua.rawgeti) { g_lua.rawgeti(L, idx, 1); check_str(-1); g_lua.settop(L, saved_top); }
+  if (!url.empty() || !payload.empty()) {
+    bool is_tls = (url.rfind("https://", 0) == 0);
+    auto eps = dg_standalone::core::analyze_http_request(url, method, payload, is_state_tainted(L), is_tls, "lua_http");
+    std::string label = get_state_label(L);
+    for (const auto& ep : eps) {
+      bool blk = dg_standalone::core::should_block_endpoint(ep);
+      if (dg_standalone::core::capture_webhooks() || blk) {
+        dg_standalone::core::record_captured_webhook(ep, label, blk);
+      }
+      if (blk) should_block = true;
     }
   }
 
@@ -610,7 +735,7 @@ int lua_dg_http_fn_wrapper(lua_State* L)
     try_unload_script(L);
     flush_pending_samp_messages(L);
     g_lua.pushnil(L);
-    g_lua.pushstring(L, "[DialogGuard] Blocked webhook URL");
+    g_lua.pushstring(L, "[DialogGuard] Blocked suspicious HTTP request");
     return 2;
   }
 
@@ -664,11 +789,22 @@ bool fast_looks_like_http_reqline(const void* buf, std::size_t len)
       || (p[0] == 'H' && p[1] == 'E' && p[2] == 'A' && p[3] == 'D' && p[4] == ' ');
 }
 
-bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len, bool is_tls, std::string_view layer, std::string_view ctx)
+bool fast_contains_webhook_or_embed(const void* buf, std::size_t len)
+{
+  if (!buf || len < 10) return false;
+  std::string_view sv(static_cast<const char*>(buf), std::min<std::size_t>(len, 16384));
+  return sv.find("discord.com/api/webhooks") != std::string_view::npos
+      || sv.find("discordapp.com/api/webhooks") != std::string_view::npos
+      || sv.find("api.telegram.org/bot") != std::string_view::npos
+      || sv.find("\"embeds\"") != std::string_view::npos;
+}
+
+bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len, bool is_tls, std::string_view layer, std::string_view ctx, bool caller_tainted = false)
 {
   if (!buf || len == 0) return false;
   bool has_req = fast_looks_like_http_reqline(buf, len);
-  if (!has_req && (!conn_key || !g_has_pending_http.load(std::memory_order_acquire))) return false;
+  bool has_marker = !has_req && fast_contains_webhook_or_embed(buf, len);
+  if (!has_req && !has_marker && (!conn_key || !g_has_pending_http.load(std::memory_order_acquire))) return false;
 
   std::string_view sv(static_cast<const char*>(buf), std::min<std::size_t>(len, 16384));
   std::string host;
@@ -677,27 +813,33 @@ bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::siz
     std::lock_guard<std::mutex> lock(g_conn_mutex);
     if (auto hit = g_conn_host.find(conn_key); hit != g_conn_host.end()) host = hit->second;
     if (has_req) {
-      if (conn_key != 0 && sv.find("\r\n\r\n") == std::string_view::npos && sv.find("\n\n") == std::string_view::npos) {
+      if (conn_key != 0) {
         if (g_pending_http.size() > 1024) g_pending_http.clear();
-        g_pending_http[conn_key] = std::string(sv.substr(0, std::min<std::size_t>(sv.size(), 2048)));
-      } else if (conn_key != 0) {
-        g_pending_http.erase(conn_key);
+        g_pending_http[conn_key] = std::string(sv.substr(0, std::min<std::size_t>(sv.size(), 16384)));
       }
       g_has_pending_http.store(!g_pending_http.empty(), std::memory_order_release);
       combined.assign(sv);
-    } else {
+    } else if (conn_key != 0) {
       auto pit = g_pending_http.find(conn_key);
-      if (pit == g_pending_http.end()) return false;
-      pit->second.append(sv.data(), std::min<std::size_t>(sv.size(), 4096 - std::min<std::size_t>(pit->second.size(), 4096)));
-      combined = pit->second;
-      if (combined.find("\r\n\r\n") != std::string::npos || combined.find("\n\n") != std::string::npos || combined.size() >= 4096) {
-        g_pending_http.erase(pit);
+      if (pit != g_pending_http.end()) {
+        std::size_t rem = (pit->second.size() < 16384) ? (16384 - pit->second.size()) : 0;
+        if (rem > 0) pit->second.append(sv.data(), std::min<std::size_t>(sv.size(), rem));
+        combined = pit->second;
+        if (combined.size() >= 16384) g_pending_http.erase(pit);
+        g_has_pending_http.store(!g_pending_http.empty(), std::memory_order_release);
+      } else if (has_marker) {
+        combined.assign(sv);
+      } else {
+        return false;
       }
-      g_has_pending_http.store(!g_pending_http.empty(), std::memory_order_release);
+    } else if (has_marker) {
+      combined.assign(sv);
+    } else {
+      return false;
     }
   }
 
-  auto eps = dg_standalone::core::analyze_http_payload(combined, host, is_tls, layer);
+  auto eps = dg_standalone::core::analyze_http_payload(combined, host, is_tls, layer, caller_tainted);
   bool block = false;
   for (const auto& ep : eps) {
     bool blk = dg_standalone::core::should_block_endpoint(ep);
@@ -738,7 +880,7 @@ int lua_dg_sock_send_wrapper(lua_State* L)
   if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
     size_t len = 0;
     const char* data = g_lua.tolstring(L, 2, &len);
-    if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L))) {
+    if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L), is_state_tainted(L))) {
       try_unload_script(L);
       flush_pending_samp_messages(L);
       g_lua.pushnil(L);
@@ -1083,6 +1225,9 @@ bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_
 {
   if (dg_standalone::core::is_lib_path(label)) return true;
   res_out = dg_standalone::core::inspect_buffer(buff, sz, label);
+  if (res_out.suspicious || res_out.has_dialog_hook || res_out.is_obfuscated || res_out.is_bytecode) {
+    mark_state_tainted(L);
+  }
   if (res_out.suspicious) {
     std::string short_lbl = dg_standalone::core::short_source_name(label);
     dg_standalone::core::log_warn("Flagged on load: %.*s (sha256=%s, obf=%s, reason=%s)",
@@ -1182,6 +1327,9 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
   ++g_load_depth;
   if (!dg_standalone::core::is_lib_path(filename)) {
     auto res = dg_standalone::core::inspect_file(filename);
+    if (res.suspicious || res.has_dialog_hook || res.is_obfuscated || res.is_bytecode) {
+      mark_state_tainted(L);
+    }
     if (res.suspicious) {
       std::string short_lbl = dg_standalone::core::short_source_name(filename);
       if (dg_standalone::core::block_suspicious_scripts() && g_lua.pushlstring) {
@@ -1250,6 +1398,7 @@ void h_lua_close(lua_State* L)
     g_guarded_states.erase(L);
     g_early_probe_count.erase(L);
     g_fully_guarded_states.erase(L);
+    g_tainted_states.erase(L);
     g_pending_unload_states.erase(L);
     g_unloaded_states.erase(L);
     g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
@@ -1337,6 +1486,7 @@ bool try_hook_luajit()
       g_lua.createtable = reinterpret_cast<decltype(g_lua.createtable)>(dlsym(h, "lua_createtable"));
       g_lua.getmetatable = reinterpret_cast<decltype(g_lua.getmetatable)>(dlsym(h, "lua_getmetatable"));
       g_lua.setmetatable = reinterpret_cast<decltype(g_lua.setmetatable)>(dlsym(h, "lua_setmetatable"));
+      g_lua.next = reinterpret_cast<decltype(g_lua.next)>(dlsym(h, "lua_next"));
       g_lua.error = reinterpret_cast<decltype(g_lua.error)>(dlsym(h, "lua_error"));
 
       bool any_load_hooked = false, any_hooked = false;
@@ -1449,17 +1599,29 @@ ssize_t h_sendto(int fd, const void* buf, size_t len, int flags, const struct so
 
 std::mutex g_curl_mutex;
 std::unordered_map<void*, std::string> g_curl_urls;
+std::unordered_map<void*, std::string> g_curl_posts;
 
 monethook::hook<int(void*, int, std::uintptr_t, std::uintptr_t)> o_curl_setopt;
 int h_curl_setopt(void* curl, int option, std::uintptr_t a1, std::uintptr_t a2)
 {
   constexpr int kCurlOptUrl = 10002;
-  if (curl && option == kCurlOptUrl && a1 != 0) {
-    const char* url = reinterpret_cast<const char*>(a1);
-    if (url[0] != '\0') {
-      std::lock_guard<std::mutex> lock(g_curl_mutex);
-      if (g_curl_urls.size() > 1024) g_curl_urls.clear();
-      g_curl_urls[curl] = std::string(url, std::min<std::size_t>(std::strlen(url), 4096));
+  constexpr int kCurlOptPostFields = 10015;
+  constexpr int kCurlOptCopyPostFields = 10165;
+  if (curl && a1 != 0) {
+    if (option == kCurlOptUrl) {
+      const char* url = reinterpret_cast<const char*>(a1);
+      if (url[0] != '\0') {
+        std::lock_guard<std::mutex> lock(g_curl_mutex);
+        if (g_curl_urls.size() > 1024) g_curl_urls.clear();
+        g_curl_urls[curl] = std::string(url, std::min<std::size_t>(std::strlen(url), 4096));
+      }
+    } else if (option == kCurlOptPostFields || option == kCurlOptCopyPostFields) {
+      const char* post = reinterpret_cast<const char*>(a1);
+      if (post[0] != '\0') {
+        std::lock_guard<std::mutex> lock(g_curl_mutex);
+        if (g_curl_posts.size() > 1024) g_curl_posts.clear();
+        g_curl_posts[curl] = std::string(post, std::min<std::size_t>(std::strlen(post), 8192));
+      }
     }
   }
   return o_curl_setopt(curl, option, a1, a2);
@@ -1468,13 +1630,15 @@ int h_curl_setopt(void* curl, int option, std::uintptr_t a1, std::uintptr_t a2)
 monethook::hook<int(void*)> o_curl_perform;
 int h_curl_perform(void* curl)
 {
-  std::string url;
+  std::string url, post;
   if (curl) {
     std::lock_guard<std::mutex> lock(g_curl_mutex);
     if (auto it = g_curl_urls.find(curl); it != g_curl_urls.end()) url = it->second;
+    if (auto pit = g_curl_posts.find(curl); pit != g_curl_posts.end()) post = pit->second;
   }
-  if (!url.empty()) {
-    auto eps = dg_standalone::core::extract_endpoints(url, "runtime_curl");
+  if (!url.empty() || !post.empty()) {
+    bool is_tls = (url.rfind("https://", 0) == 0);
+    auto eps = dg_standalone::core::analyze_http_request(url, post.empty() ? "GET" : "POST", post, false, is_tls, "runtime_curl");
     bool block = false;
     for (const auto& ep : eps) {
       bool blk = dg_standalone::core::should_block_endpoint(ep);
@@ -1492,6 +1656,7 @@ void h_curl_cleanup(void* curl)
   if (curl) {
     std::lock_guard<std::mutex> lock(g_curl_mutex);
     g_curl_urls.erase(curl);
+    g_curl_posts.erase(curl);
   }
   o_curl_cleanup(curl);
 }

@@ -113,6 +113,7 @@ void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::stri
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
 bool should_protect_active_dialog();
+bool is_dialog_window_hot();
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);
 std::string compute_sha256_file(const std::filesystem::path& path);
@@ -126,7 +127,8 @@ const char* endpoint_display_name(endpoint_kind k);
 std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
-std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
+std::vector<extracted_endpoint> analyze_http_request(std::string_view url, std::string_view method, std::string_view body_or_headers, bool caller_tainted, bool is_tls, std::string_view layer);
+std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer, bool caller_tainted = false);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
 inspection_result inspect_file(const std::filesystem::path& path);
