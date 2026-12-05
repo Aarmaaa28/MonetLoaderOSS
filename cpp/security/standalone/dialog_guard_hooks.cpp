@@ -408,6 +408,7 @@ struct {
   void (*rawgeti)(lua_State*, int, int) = nullptr;
   void (*rawset)(lua_State*, int) = nullptr;
   void (*replace)(lua_State*, int) = nullptr;
+  void (*insert)(lua_State*, int) = nullptr;
   void (*createtable)(lua_State*, int, int) = nullptr;
   int (*getmetatable)(lua_State*, int) = nullptr;
   int (*setmetatable)(lua_State*, int) = nullptr;
@@ -998,6 +999,8 @@ bool is_skipped_vm_std_key(std::string_view k)
       || k == "ltn12" || k == "requests" || k == "copas";
 }
 
+bool is_http_fn_wrapped(lua_State* L, int fn_idx);
+
 bool scan_lua_value_tree(
     lua_State* L,
     int idx,
@@ -1103,6 +1106,7 @@ bool scan_lua_value_tree(
     if (fptr && !visited_funcs.insert(fptr).second) return false;
     bool is_lua_fn = (!g_lua.tocfunction || g_lua.tocfunction(L, abs_idx) == nullptr);
     if (!is_lua_fn) return false;
+    if (is_http_fn_wrapped(L, abs_idx)) return false;
 
     if (g_lua.dump && dump_budget > 0 && (!g_lua.checkstack || g_lua.checkstack(L, 4))) {
       --dump_budget;
@@ -1248,23 +1252,47 @@ int lua_dg_string_builder_wrapper(lua_State* L, const char* layer)
 {
   ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
-  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
-  g_lua.pushvalue(L, lua_upvalueindex(1));
-  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
-  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
-    if (g_lua.error) return g_lua.error(L);
-    g_lua.settop(L, nargs);
-    return 0;
+  int nres = 0;
+  int res_start = 1;
+  if (g_lua.insert) {
+    if (g_lua.checkstack && !g_lua.checkstack(L, 4)) {
+      g_lua.pushstring(L, "[DialogGuard] stack overflow");
+      if (g_lua.error) return g_lua.error(L);
+      return 0;
+    }
+    g_lua.pushvalue(L, lua_upvalueindex(1));
+    g_lua.insert(L, 1);
+    if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+      if (g_lua.error) return g_lua.error(L);
+      g_lua.settop(L, 0);
+      return 0;
+    }
+    nres = g_lua.gettop(L);
+    res_start = 1;
+  } else {
+    if (g_lua.checkstack && !g_lua.checkstack(L, nargs + 4)) {
+      g_lua.pushstring(L, "[DialogGuard] stack overflow");
+      if (g_lua.error) return g_lua.error(L);
+      return 0;
+    }
+    g_lua.pushvalue(L, lua_upvalueindex(1));
+    for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+    if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+      if (g_lua.error) return g_lua.error(L);
+      g_lua.settop(L, nargs);
+      return 0;
+    }
+    nres = g_lua.gettop(L) - nargs;
+    res_start = nargs + 1;
   }
-  int nres = g_lua.gettop(L) - nargs;
-  if (nres >= 1 && g_lua.type(L, nargs + 1) == LUA_TSTRING) {
+  if (nres >= 1 && g_lua.type(L, res_start) == LUA_TSTRING) {
     size_t len = 0;
-    const char* s = g_lua.tolstring(L, nargs + 1, &len);
+    const char* s = g_lua.tolstring(L, res_start, &len);
     if (s && len >= 20) {
       inspect_runtime_lua_string(L, std::string_view(s, len), layer, true);
     }
   }
-  g_lua.settop(L, nargs + nres);
+  g_lua.settop(L, (res_start - 1) + nres);
   return nres;
 }
 
@@ -1475,6 +1503,80 @@ int lua_dg_onSendRpc_wrapper(lua_State* L)
   return g_lua.gettop(L) - nargs;
 }
 
+int lua_dg_onReceiveRpc_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TNUMBER
+      && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_ScrShowDialog
+      && !dg_standalone::core::is_samp_tracker_active()) {
+    int bs_t = g_lua.type(L, 2);
+    if (bs_t == LUA_TUSERDATA || bs_t == LUA_TNUMBER || bs_t == LUA_TLIGHTUSERDATA) {
+      int base = g_lua.gettop(L);
+      auto call_bs_0 = [&](const char* fn) {
+        g_lua.getfield(L, LUA_GLOBALSINDEX, fn);
+        if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+          g_lua.pushvalue(L, 2);
+          call_orig_pcall(L, 1, 0, 0);
+        }
+        g_lua.settop(L, base);
+      };
+      std::int16_t did = 0;
+      std::uint8_t style = 0;
+      std::string title;
+      call_bs_0("raknetBitStreamResetReadPointer");
+      g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetBitStreamReadInt16");
+      if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+        g_lua.pushvalue(L, 2);
+        if (call_orig_pcall(L, 1, 1, 0) == LUA_OK && g_lua.gettop(L) > base) {
+          did = static_cast<std::int16_t>(g_lua.tointeger(L, -1));
+        }
+      }
+      g_lua.settop(L, base);
+      g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetBitStreamReadInt8");
+      if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+        g_lua.pushvalue(L, 2);
+        if (call_orig_pcall(L, 1, 1, 0) == LUA_OK && g_lua.gettop(L) > base) {
+          style = static_cast<std::uint8_t>(g_lua.tointeger(L, -1));
+        }
+      }
+      g_lua.settop(L, base);
+      std::uint8_t tlen = 0;
+      g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetBitStreamReadInt8");
+      if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+        g_lua.pushvalue(L, 2);
+        if (call_orig_pcall(L, 1, 1, 0) == LUA_OK && g_lua.gettop(L) > base) {
+          tlen = static_cast<std::uint8_t>(g_lua.tointeger(L, -1));
+        }
+      }
+      g_lua.settop(L, base);
+      if (tlen > 0) {
+        g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetBitStreamReadString");
+        if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+          g_lua.pushvalue(L, 2);
+          g_lua.pushinteger(L, tlen);
+          if (call_orig_pcall(L, 2, 1, 0) == LUA_OK && g_lua.gettop(L) > base && g_lua.type(L, -1) == LUA_TSTRING) {
+            size_t slen = 0;
+            const char* ts = g_lua.tolstring(L, -1, &slen);
+            if (ts && slen > 0) title.assign(ts, slen);
+          }
+        }
+        g_lua.settop(L, base);
+      }
+      call_bs_0("raknetBitStreamResetReadPointer");
+      dg_standalone::core::on_server_show_dialog(did, style, std::move(title), {});
+    }
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    g_lua.settop(L, nargs);
+    return 0;
+  }
+  return g_lua.gettop(L) - nargs;
+}
+
 int lua_dg_addEventHandler(lua_State* L)
 {
   ensure_coroutine_linked(L);
@@ -1488,9 +1590,12 @@ int lua_dg_addEventHandler(lua_State* L)
     size_t len = 0;
     const char* name = g_lua.tolstring(L, 1, &len);
     std::string_view ev = name ? std::string_view(name, len) : std::string_view {};
-    if (ev == "onSendRpc") {
+    lua_CFunction wrapper = nullptr;
+    if (ev == "onSendRpc") wrapper = lua_dg_onSendRpc_wrapper;
+    else if (ev == "onReceiveRpc") wrapper = lua_dg_onReceiveRpc_wrapper;
+    if (wrapper) {
       g_lua.pushvalue(L, 2);
-      g_lua.pushcclosure(L, lua_dg_onSendRpc_wrapper, 1);
+      g_lua.pushcclosure(L, wrapper, 1);
       int wrapped_idx = g_lua.gettop(L);
       g_lua.pushvalue(L, lua_upvalueindex(1));
       g_lua.pushvalue(L, 1);
@@ -1514,6 +1619,7 @@ int lua_dg_global_newindex(lua_State* L)
     std::string_view ksv = key ? std::string_view(key, len) : std::string_view {};
     lua_CFunction wrapper = nullptr;
     if (ksv == "onSendRpc") wrapper = lua_dg_onSendRpc_wrapper;
+    else if (ksv == "onReceiveRpc") wrapper = lua_dg_onReceiveRpc_wrapper;
     else if (ksv == "sampHasDialogRespond") wrapper = lua_dg_sampHasDialogRespond;
     else if (ksv == "sampSetDialogClientside") wrapper = lua_dg_sampSetDialogClientside;
     else if (ksv == "sampGetDialogText" || ksv == "sampGetDialogCaption") wrapper = lua_dg_sampGetDialogString_blocked;
@@ -1727,7 +1833,7 @@ bool inspect_lua_http_call(lua_State* L, int nargs)
   std::string url, method, payload;
   int budget = 256;
 
-  for (int idx = 1; idx <= std::min(nargs, 6); ++idx) {
+  for (int idx = 1; idx <= std::min(nargs, 12); ++idx) {
     collect_lua_http_arg(L, idx, 0, budget, url, method, payload);
   }
   if (method.empty() && !payload.empty()) method = "POST";
@@ -2775,39 +2881,68 @@ void mark_http_fn_wrapped(lua_State* L, int fn_idx)
   g_lua.settop(L, base);
 }
 
+bool wrap_http_fn_to_top(lua_State* L, int fn_idx)
+{
+  if (!L || g_lua.type(L, fn_idx) != LUA_TFUNCTION || is_http_fn_wrapped(L, fn_idx)) return false;
+  if (fn_idx < 0) fn_idx = g_lua.gettop(L) + fn_idx + 1;
+  static constexpr char kHttpTrampoline[] =
+      "local c,f=... return function(...) local b,m=c(...) if b then return nil,m end return f(...) end";
+  bool is_lua_fn = (!g_lua.tocfunction || g_lua.tocfunction(L, fn_idx) == nullptr);
+  if (is_lua_fn && g_lua.rawget && (g_lua.loadbuffer != nullptr || g_lua.loadbufferx != nullptr)) {
+    int base = g_lua.gettop(L);
+    scope_depth_guard depth_guard(g_load_depth);
+    if (call_orig_loadbuffer(L, kHttpTrampoline, sizeof(kHttpTrampoline) - 1, "dg_http_wrap") == LUA_OK) {
+      g_lua.pushcclosure(L, lua_dg_http_precheck_fn, 0);
+      g_lua.pushvalue(L, fn_idx);
+      if (call_orig_pcall(L, 2, 1, 0) == LUA_OK && g_lua.type(L, -1) == LUA_TFUNCTION) {
+        mark_http_fn_wrapped(L, -1);
+        return true;
+      }
+    }
+    g_lua.settop(L, base);
+  }
+  g_lua.pushvalue(L, fn_idx);
+  g_lua.pushcclosure(L, lua_dg_http_fn_wrapper, 1);
+  return true;
+}
+
 void wrap_http_module_table(lua_State* L, int tbl_idx, int depth = 0)
 {
   if (!L || depth > 2 || g_lua.type(L, tbl_idx) != LUA_TTABLE) return;
   if (tbl_idx < 0) tbl_idx = g_lua.gettop(L) + tbl_idx + 1;
   int saved_top = g_lua.gettop(L);
-  static constexpr char kHttpTrampoline[] =
-      "local c,f=... return function(...) local b,m=c(...) if b then return nil,m end return f(...) end";
+
+  auto read_tbl_field = [&](int tidx, const char* k) {
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, k);
+      g_lua.rawget(L, tidx);
+    } else {
+      g_lua.getfield(L, tidx, k);
+    }
+  };
+  auto write_tbl_field = [&](int tidx, const char* k, int val_idx) {
+    if (val_idx < 0) val_idx = g_lua.gettop(L) + val_idx + 1;
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, k);
+      g_lua.pushvalue(L, val_idx);
+      g_lua.rawset(L, tidx);
+    } else {
+      g_lua.pushvalue(L, val_idx);
+      g_lua.setfield(L, tidx, k);
+    }
+  };
 
   for (const char* m : {
       "request", "post", "get", "put", "patch", "delete", "head",
       "options", "trace", "fetch", "download", "open", "send_request",
-      "POST", "GET"
+      "POST", "GET", "send_webhook", "webhook", "post_json", "postJson",
+      "http_post", "http_get", "sendRequest", "async_request", "asyncRequest",
+      "perform", "exec", "query"
   }) {
-    g_lua.getfield(L, tbl_idx, m);
+    read_tbl_field(tbl_idx, m);
     if (g_lua.type(L, -1) == LUA_TFUNCTION && !is_http_fn_wrapped(L, -1)) {
-      bool is_lua_fn = (!g_lua.tocfunction || g_lua.tocfunction(L, -1) == nullptr);
-      bool wrapped_via_lua = false;
-      if (is_lua_fn && g_lua.rawget && (g_lua.loadbuffer != nullptr || g_lua.loadbufferx != nullptr)) {
-        scope_depth_guard depth_guard(g_load_depth);
-        if (call_orig_loadbuffer(L, kHttpTrampoline, sizeof(kHttpTrampoline) - 1, "dg_http_wrap") == LUA_OK) {
-          g_lua.pushcclosure(L, lua_dg_http_precheck_fn, 0);
-          g_lua.pushvalue(L, saved_top + 1);
-          if (call_orig_pcall(L, 2, 1, 0) == LUA_OK && g_lua.type(L, -1) == LUA_TFUNCTION) {
-            mark_http_fn_wrapped(L, -1);
-            g_lua.setfield(L, tbl_idx, m);
-            wrapped_via_lua = true;
-          }
-        }
-        g_lua.settop(L, saved_top + 1);
-      }
-      if (!wrapped_via_lua) {
-        g_lua.pushcclosure(L, lua_dg_http_fn_wrapper, 1);
-        g_lua.setfield(L, tbl_idx, m);
+      if (wrap_http_fn_to_top(L, saved_top + 1)) {
+        write_tbl_field(tbl_idx, m, -1);
       }
     }
     g_lua.settop(L, saved_top);
@@ -2816,18 +2951,18 @@ void wrap_http_module_table(lua_State* L, int tbl_idx, int depth = 0)
       "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6",
       "wrap", "create", "connect", "connect4", "connect6"
   }) {
-    g_lua.getfield(L, tbl_idx, f);
+    read_tbl_field(tbl_idx, f);
     if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_sock_factory_wrapper)) {
       g_lua.pushcclosure(L, lua_dg_sock_factory_wrapper, 1);
-      g_lua.setfield(L, tbl_idx, f);
+      write_tbl_field(tbl_idx, f, -1);
     }
     g_lua.settop(L, saved_top);
   }
   auto wrap_direct = [&](const char* k, lua_CFunction fn) {
-    g_lua.getfield(L, tbl_idx, k);
+    read_tbl_field(tbl_idx, k);
     if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != fn)) {
       g_lua.pushcclosure(L, fn, 1);
-      g_lua.setfield(L, tbl_idx, k);
+      write_tbl_field(tbl_idx, k, -1);
     }
     g_lua.settop(L, saved_top);
   };
@@ -2837,14 +2972,27 @@ void wrap_http_module_table(lua_State* L, int tbl_idx, int depth = 0)
   wrap_direct("setfd", lua_dg_sock_setfd_wrapper);
   wrap_direct("addthread", lua_dg_copas_addthread_wrapper);
 
-  for (const char* sub : { "https_socket", "http_socket", "http", "https", "core" }) {
-    if (g_lua.rawget) {
-      g_lua.pushstring(L, sub);
-      g_lua.rawget(L, tbl_idx);
-    } else {
-      g_lua.getfield(L, tbl_idx, sub);
-    }
+  for (const char* sub : { "https_socket", "http_socket", "http", "https", "core", "client", "sync", "async" }) {
+    read_tbl_field(tbl_idx, sub);
     if (g_lua.type(L, -1) == LUA_TTABLE) wrap_http_module_table(L, -1, depth + 1);
+    g_lua.settop(L, saved_top);
+  }
+
+  if (g_lua.getmetatable(L, tbl_idx) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+    int mt_idx = g_lua.gettop(L);
+    read_tbl_field(mt_idx, "__index");
+    if (g_lua.type(L, -1) == LUA_TTABLE) {
+      wrap_http_module_table(L, -1, depth + 1);
+    }
+    g_lua.settop(L, mt_idx);
+    read_tbl_field(mt_idx, "__call");
+    if (g_lua.type(L, -1) == LUA_TFUNCTION && !is_http_fn_wrapped(L, -1)) {
+      if (wrap_http_fn_to_top(L, -1)) {
+        write_tbl_field(mt_idx, "__call", -1);
+      }
+    }
+    g_lua.settop(L, saved_top);
+  } else {
     g_lua.settop(L, saved_top);
   }
 }
@@ -2916,14 +3064,41 @@ int lua_dg_load_wrapper(lua_State* L)
   return nres;
 }
 
-bool table_looks_like_http_mod(lua_State* L, int tbl_idx)
+bool may_be_http_mod_name(std::string_view mod_lower)
 {
-  if (!L || g_lua.type(L, tbl_idx) != LUA_TTABLE) return false;
+  return mod_lower.find("http") != std::string_view::npos
+      || mod_lower.find("requests") != std::string_view::npos
+      || mod_lower.find("ssl") != std::string_view::npos
+      || mod_lower.find("socket") != std::string_view::npos
+      || mod_lower.find("copas") != std::string_view::npos
+      || mod_lower.find("curl") != std::string_view::npos
+      || mod_lower.find("fetch") != std::string_view::npos
+      || mod_lower.find("websocket") != std::string_view::npos
+      || mod_lower.find("webhook") != std::string_view::npos
+      || mod_lower.find("luajit-request") != std::string_view::npos;
+}
+
+bool table_looks_like_http_mod(lua_State* L, int tbl_idx, int depth = 0)
+{
+  if (!L || depth > 1 || g_lua.type(L, tbl_idx) != LUA_TTABLE) return false;
   if (tbl_idx < 0) tbl_idx = g_lua.gettop(L) + tbl_idx + 1;
   int saved = g_lua.gettop(L);
   bool hit = false;
-  for (const char* k : { "request", "post", "get", "tcp", "wrap", "dohandshake", "addthread", "setfd", "send" }) {
-    g_lua.getfield(L, tbl_idx, k);
+  auto read_k = [&](const char* k) {
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, k);
+      g_lua.rawget(L, tbl_idx);
+    } else {
+      g_lua.getfield(L, tbl_idx, k);
+    }
+  };
+  for (const char* k : {
+      "request", "post", "get", "fetch", "download", "send_request",
+      "sendRequest", "async_request", "asyncRequest", "post_json", "postJson",
+      "send_webhook", "webhook", "http_post", "http_get",
+      "tcp", "wrap", "dohandshake", "addthread", "setfd", "send"
+  }) {
+    read_k(k);
     if (g_lua.type(L, -1) == LUA_TFUNCTION) {
       hit = true;
       g_lua.settop(L, saved);
@@ -2931,8 +3106,25 @@ bool table_looks_like_http_mod(lua_State* L, int tbl_idx)
     }
     g_lua.settop(L, saved);
   }
+  if (!hit && g_lua.getmetatable(L, tbl_idx) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+    int mt_idx = g_lua.gettop(L);
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, "__index");
+      g_lua.rawget(L, mt_idx);
+    } else {
+      g_lua.getfield(L, mt_idx, "__index");
+    }
+    if (g_lua.type(L, -1) == LUA_TTABLE && table_looks_like_http_mod(L, -1, depth + 1)) {
+      hit = true;
+    }
+    g_lua.settop(L, saved);
+  } else {
+    g_lua.settop(L, saved);
+  }
   return hit;
 }
+
+bool wrap_loaded_module_slot(lua_State* L, int mod_idx, std::string_view mod_lower, bool& wrapped_http_out);
 
 int lua_dg_loadfile_wrapper(lua_State* L)
 {
@@ -2970,8 +3162,9 @@ int lua_dg_loadfile_wrapper(lua_State* L)
     return 1;
   }
   int nres = g_lua.gettop(L) - nargs;
-  if (nres >= 1 && g_lua.type(L, nargs + 1) == LUA_TTABLE && table_looks_like_http_mod(L, nargs + 1)) {
-    wrap_http_module_table(L, nargs + 1);
+  if (nres >= 1) {
+    bool wrapped_http = false;
+    wrap_loaded_module_slot(L, nargs + 1, {}, wrapped_http);
   }
   patch_socket_metatables(L);
   g_lua.settop(L, nargs + nres);
@@ -3128,7 +3321,13 @@ void wrap_ltn12_table(lua_State* L, int tbl_idx)
     g_lua.getfield(L, -1, "string");
     if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_ltn12_source_string_wrapper)) {
       g_lua.pushcclosure(L, lua_dg_ltn12_source_string_wrapper, 1);
-      g_lua.setfield(L, -2, "string");
+      if (g_lua.rawget) {
+        g_lua.pushstring(L, "string");
+        g_lua.pushvalue(L, -2);
+        g_lua.rawset(L, -4);
+      } else {
+        g_lua.setfield(L, -2, "string");
+      }
     }
   }
   g_lua.settop(L, saved_top);
@@ -3205,28 +3404,320 @@ int lua_dg_ffi_load_wrapper(lua_State* L)
   return nres;
 }
 
+int lua_dg_effil_runner_call_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  if (inspect_lua_http_call(L, nargs)) {
+    try_unload_script(L);
+    flush_pending_samp_messages(L);
+    g_lua.pushnil(L);
+    g_lua.pushstring(L, "[DialogGuard] Blocked suspicious effil worker call");
+    return 2;
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    return 0;
+  }
+  return g_lua.gettop(L) - nargs;
+}
+
+int lua_dg_effil_thread_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TFUNCTION) {
+    if (g_lua.getupvalue) {
+      int base = g_lua.gettop(L);
+      int node_budget = 64;
+      int dump_budget = 4;
+      std::unordered_set<const void*> visited_tables;
+      std::unordered_set<const void*> visited_funcs;
+      bool found_uv = false;
+      std::string lbl = get_state_label(L);
+      for (int u = 1; u <= 32 && !found_uv; ++u) {
+        const char* uname = g_lua.getupvalue(L, 1, u);
+        if (!uname) break;
+        scan_lua_value_tree(L, -1, 0, node_budget, dump_budget, visited_tables, visited_funcs, lbl, found_uv);
+        g_lua.settop(L, base);
+      }
+      if (found_uv) {
+        mark_state_suspicious(L);
+        try_unload_script(L);
+        flush_pending_samp_messages(L);
+        if (dg_standalone::core::block_suspicious_scripts()) {
+          g_lua.pushstring(L, "[DialogGuard] Blocked suspicious effil worker upvalue");
+          if (g_lua.error) return g_lua.error(L);
+          return 0;
+        }
+      }
+    }
+    if (g_lua.dump && (!g_lua.tocfunction || g_lua.tocfunction(L, 1) == nullptr)) {
+      std::string dumped;
+      int base = g_lua.gettop(L);
+      g_lua.pushvalue(L, 1);
+      if (g_lua.dump(L, vm_dump_writer, &dumped) == 0 && !dumped.empty()) {
+        g_lua.settop(L, base);
+        dg_standalone::inspection_result res;
+        std::string effil_lbl = "effil_thread:" + get_state_label(L);
+        if (!check_runtime_chunk(L, dumped.data(), dumped.size(), effil_lbl, res)) {
+          if (g_lua.error) return g_lua.error(L);
+          return 0;
+        }
+      } else {
+        g_lua.settop(L, base);
+      }
+    }
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    return 0;
+  }
+  int nres = g_lua.gettop(L) - nargs;
+  if (nres >= 1 && (g_lua.type(L, nargs + 1) == LUA_TUSERDATA || g_lua.type(L, nargs + 1) == LUA_TTABLE)) {
+    int base = g_lua.gettop(L);
+    if (g_lua.getmetatable(L, nargs + 1) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+      int mt_idx = g_lua.gettop(L);
+      if (g_lua.rawget) {
+        g_lua.pushstring(L, "__call");
+        g_lua.rawget(L, mt_idx);
+      } else {
+        g_lua.getfield(L, mt_idx, "__call");
+      }
+      if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_effil_runner_call_wrapper)) {
+        g_lua.pushcclosure(L, lua_dg_effil_runner_call_wrapper, 1);
+        if (g_lua.rawget) {
+          g_lua.pushstring(L, "__call");
+          g_lua.pushvalue(L, -2);
+          g_lua.rawset(L, mt_idx);
+        } else {
+          g_lua.setfield(L, mt_idx, "__call");
+        }
+      }
+    }
+    g_lua.settop(L, base);
+  }
+  return nres;
+}
+
+int lua_dg_effil_index_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  bool want_thread = false;
+  if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* s = g_lua.tolstring(L, 2, &len);
+    want_thread = (s && len == 6 && std::memcmp(s, "thread", 6) == 0);
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    return 0;
+  }
+  int nres = g_lua.gettop(L) - nargs;
+  if (want_thread && nres >= 1 && g_lua.type(L, nargs + 1) == LUA_TFUNCTION
+      && (!g_lua.tocfunction || g_lua.tocfunction(L, nargs + 1) != lua_dg_effil_thread_wrapper)) {
+    if (nres == 1) {
+      g_lua.pushvalue(L, nargs + 1);
+      g_lua.pushcclosure(L, lua_dg_effil_thread_wrapper, 1);
+      return 1;
+    }
+    if (g_lua.replace) {
+      g_lua.pushvalue(L, nargs + 1);
+      g_lua.pushcclosure(L, lua_dg_effil_thread_wrapper, 1);
+      g_lua.replace(L, nargs + 1);
+    }
+  }
+  return nres;
+}
+
+bool userdata_looks_like_effil(lua_State* L, int ud_idx)
+{
+  if (!L || g_lua.type(L, ud_idx) != LUA_TUSERDATA) return false;
+  int base = g_lua.gettop(L);
+  if (ud_idx < 0) ud_idx = base + ud_idx + 1;
+  bool hit = false;
+  if (g_lua.getmetatable(L, ud_idx) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+    int mt_idx = g_lua.gettop(L);
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, "__type");
+      g_lua.rawget(L, mt_idx);
+    } else {
+      g_lua.getfield(L, mt_idx, "__type");
+    }
+    if (g_lua.type(L, -1) == LUA_TTABLE) {
+      int type_idx = g_lua.gettop(L);
+      if (g_lua.rawget) {
+        g_lua.pushstring(L, "name");
+        g_lua.rawget(L, type_idx);
+      } else {
+        g_lua.getfield(L, type_idx, "name");
+      }
+      if (g_lua.type(L, -1) == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = g_lua.tolstring(L, -1, &len);
+        if (s && len > 0 && std::string_view(s, len).find("effil") != std::string_view::npos) hit = true;
+      }
+    }
+  }
+  g_lua.settop(L, base);
+  return hit;
+}
+
+void wrap_effil_module(lua_State* L, int idx)
+{
+  if (!L) return;
+  int t = g_lua.type(L, idx);
+  if (t != LUA_TTABLE && t != LUA_TUSERDATA) return;
+  if (idx < 0) idx = g_lua.gettop(L) + idx + 1;
+  int base = g_lua.gettop(L);
+
+  auto wrap_thread_field = [&](int tbl_idx) {
+    int tbase = g_lua.gettop(L);
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, "thread");
+      g_lua.rawget(L, tbl_idx);
+    } else {
+      g_lua.getfield(L, tbl_idx, "thread");
+    }
+    if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_effil_thread_wrapper)) {
+      g_lua.pushcclosure(L, lua_dg_effil_thread_wrapper, 1);
+      if (g_lua.rawget) {
+        g_lua.pushstring(L, "thread");
+        g_lua.pushvalue(L, -2);
+        g_lua.rawset(L, tbl_idx);
+      } else {
+        g_lua.setfield(L, tbl_idx, "thread");
+      }
+    }
+    g_lua.settop(L, tbase);
+  };
+
+  if (t == LUA_TTABLE) {
+    wrap_thread_field(idx);
+  }
+  if (g_lua.getmetatable(L, idx) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+    int mt_idx = g_lua.gettop(L);
+    if (g_lua.rawget) {
+      g_lua.pushstring(L, "__index");
+      g_lua.rawget(L, mt_idx);
+    } else {
+      g_lua.getfield(L, mt_idx, "__index");
+    }
+    int idx_t = g_lua.type(L, -1);
+    if (idx_t == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_effil_index_wrapper)) {
+      g_lua.pushcclosure(L, lua_dg_effil_index_wrapper, 1);
+      if (g_lua.rawget) {
+        g_lua.pushstring(L, "__index");
+        g_lua.pushvalue(L, -2);
+        g_lua.rawset(L, mt_idx);
+      } else {
+        g_lua.setfield(L, mt_idx, "__index");
+      }
+    } else if (idx_t == LUA_TTABLE) {
+      wrap_thread_field(g_lua.gettop(L));
+    }
+  }
+  g_lua.settop(L, base);
+}
+
+bool wrap_loaded_module_slot(lua_State* L, int mod_idx, std::string_view mod_lower, bool& wrapped_http_out)
+{
+  if (!L) return false;
+  int abs_idx = (mod_idx < 0) ? (g_lua.gettop(L) + mod_idx + 1) : mod_idx;
+  int t = g_lua.type(L, abs_idx);
+  bool is_ltn12 = (mod_lower == "ltn12" || mod_lower == "lib.ltn12");
+  bool is_ffi = (mod_lower == "ffi");
+  bool is_effil = (mod_lower == "effil" || mod_lower == "lib.effil");
+  bool name_http = !mod_lower.empty() && may_be_http_mod_name(mod_lower);
+
+  if (t == LUA_TUSERDATA) {
+    if (is_effil || userdata_looks_like_effil(L, abs_idx)) {
+      wrap_effil_module(L, abs_idx);
+      wrapped_http_out = true;
+      return true;
+    }
+    int base = g_lua.gettop(L);
+    if (g_lua.getmetatable(L, abs_idx) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+      wrap_socket_metatable(L, -1);
+    }
+    g_lua.settop(L, base);
+    return false;
+  }
+
+  if (t == LUA_TFUNCTION) {
+    if (name_http && !is_http_fn_wrapped(L, abs_idx)) {
+      int top = g_lua.gettop(L);
+      if (wrap_http_fn_to_top(L, abs_idx)) {
+        if (g_lua.replace) {
+          g_lua.replace(L, abs_idx);
+          wrapped_http_out = true;
+          return true;
+        }
+        g_lua.settop(L, top);
+        return false;
+      }
+      g_lua.settop(L, top);
+    }
+    return false;
+  }
+
+  if (t != LUA_TTABLE) return false;
+
+  bool did_wrap = false;
+  if (is_ltn12) {
+    wrap_ltn12_table(L, abs_idx);
+    did_wrap = true;
+  }
+  if (is_ffi) {
+    int base = g_lua.gettop(L);
+    g_lua.getfield(L, abs_idx, "load");
+    if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_ffi_load_wrapper)) {
+      g_lua.pushcclosure(L, lua_dg_ffi_load_wrapper, 1);
+      g_lua.setfield(L, abs_idx, "load");
+      did_wrap = true;
+    }
+    g_lua.settop(L, base);
+  }
+  if (is_effil) {
+    wrap_effil_module(L, abs_idx);
+    did_wrap = true;
+  }
+  if (name_http || table_looks_like_http_mod(L, abs_idx)) {
+    wrap_http_module_table(L, abs_idx);
+    wrapped_http_out = true;
+    did_wrap = true;
+  }
+  return did_wrap;
+}
+
 int lua_dg_require_wrapper(lua_State* L)
 {
   ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
-  bool may_be_http_mod = false;
-  bool is_ltn12 = false;
-  bool is_ffi = false;
-  {
-    std::string mod;
-    if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
-      size_t len = 0;
-      const char* s = g_lua.tolstring(L, 1, &len);
-      if (s && len > 0) mod = to_lower(std::string_view(s, len));
+  std::string mod_orig;
+  std::string mod_lower;
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* s = g_lua.tolstring(L, 1, &len);
+    if (s && len > 0) {
+      mod_orig.assign(s, len);
+      mod_lower = to_lower(mod_orig);
     }
-    is_ltn12 = (mod == "ltn12" || mod == "lib.ltn12");
-    is_ffi = (mod == "ffi");
-    may_be_http_mod = (mod.find("http") != std::string::npos || mod.find("requests") != std::string::npos
-        || mod.find("ssl") != std::string::npos || mod.find("socket") != std::string::npos
-        || mod.find("copas") != std::string::npos || mod.find("curl") != std::string::npos
-        || mod.find("fetch") != std::string::npos || mod.find("websocket") != std::string::npos
-        || mod.find("luajit-request") != std::string::npos);
   }
+  bool may_be_http_mod = may_be_http_mod_name(mod_lower);
 
   if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -3243,23 +3734,69 @@ int lua_dg_require_wrapper(lua_State* L)
   }
 
   int nres = g_lua.gettop(L) - nargs;
-  if (nres >= 1 && g_lua.type(L, nargs + 1) == LUA_TTABLE) {
-    if (is_ltn12) wrap_ltn12_table(L, nargs + 1);
-    if (is_ffi) {
+  bool wrapped_http = false;
+  if (nres >= 1) {
+    int res_t = g_lua.type(L, nargs + 1);
+    bool wrapped_slot = wrap_loaded_module_slot(L, nargs + 1, mod_lower, wrapped_http);
+    if (wrapped_slot && res_t == LUA_TFUNCTION && !mod_orig.empty()) {
       int base = g_lua.gettop(L);
-      g_lua.getfield(L, nargs + 1, "load");
-      if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_ffi_load_wrapper)) {
-        g_lua.pushcclosure(L, lua_dg_ffi_load_wrapper, 1);
-        g_lua.setfield(L, nargs + 1, "load");
+      g_lua.getfield(L, LUA_GLOBALSINDEX, "package");
+      if (g_lua.type(L, -1) == LUA_TTABLE) {
+        g_lua.getfield(L, -1, "loaded");
+        if (g_lua.type(L, -1) == LUA_TTABLE) {
+          g_lua.pushlstring(L, mod_orig.data(), mod_orig.size());
+          g_lua.pushvalue(L, nargs + 1);
+          g_lua.rawset(L, -3);
+        }
       }
       g_lua.settop(L, base);
     }
-    if (may_be_http_mod || table_looks_like_http_mod(L, nargs + 1)) {
-      wrap_http_module_table(L, nargs + 1);
-      may_be_http_mod = true;
+    if (res_t == LUA_TBOOLEAN || res_t == LUA_TNIL) {
+      if (!mod_orig.empty()) {
+        int base = g_lua.gettop(L);
+        g_lua.getfield(L, LUA_GLOBALSINDEX, "package");
+        if (g_lua.type(L, -1) == LUA_TTABLE) {
+          g_lua.getfield(L, -1, "loaded");
+          if (g_lua.type(L, -1) == LUA_TTABLE) {
+            if (g_lua.rawget) {
+              g_lua.pushlstring(L, mod_orig.data(), mod_orig.size());
+              g_lua.rawget(L, -2);
+            } else {
+              g_lua.getfield(L, -1, mod_orig.c_str());
+            }
+            if (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA) {
+              wrap_loaded_module_slot(L, -1, mod_lower, wrapped_http);
+            }
+          }
+        }
+        g_lua.settop(L, base);
+        g_lua.getfield(L, LUA_GLOBALSINDEX, mod_orig.c_str());
+        if (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA) {
+          wrap_loaded_module_slot(L, -1, mod_lower, wrapped_http);
+        }
+        g_lua.settop(L, base);
+      }
     }
+  } else if (!mod_orig.empty()) {
+    int base = g_lua.gettop(L);
+    g_lua.getfield(L, LUA_GLOBALSINDEX, "package");
+    if (g_lua.type(L, -1) == LUA_TTABLE) {
+      g_lua.getfield(L, -1, "loaded");
+      if (g_lua.type(L, -1) == LUA_TTABLE) {
+        if (g_lua.rawget) {
+          g_lua.pushlstring(L, mod_orig.data(), mod_orig.size());
+          g_lua.rawget(L, -2);
+        } else {
+          g_lua.getfield(L, -1, mod_orig.c_str());
+        }
+        if (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA) {
+          wrap_loaded_module_slot(L, -1, mod_lower, wrapped_http);
+        }
+      }
+    }
+    g_lua.settop(L, base);
   }
-  if (may_be_http_mod) try_hook_native_net();
+  if (may_be_http_mod || wrapped_http) try_hook_native_net();
   patch_socket_metatables(L);
   g_lua.settop(L, nargs + nres);
   return nres;
@@ -3269,6 +3806,12 @@ int lua_dg_loader_fn_wrapper(lua_State* L)
 {
   ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
+  std::string mod_lower;
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* s = g_lua.tolstring(L, 1, &len);
+    if (s && len > 0) mod_lower = to_lower(std::string_view(s, len));
+  }
   if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
   g_lua.pushvalue(L, lua_upvalueindex(1));
   for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
@@ -3278,10 +3821,11 @@ int lua_dg_loader_fn_wrapper(lua_State* L)
     return 0;
   }
   int nres = g_lua.gettop(L) - nargs;
-  if (nres >= 1 && g_lua.type(L, nargs + 1) == LUA_TTABLE && table_looks_like_http_mod(L, nargs + 1)) {
-    wrap_http_module_table(L, nargs + 1);
-    try_hook_native_net();
+  bool wrapped_http = false;
+  if (nres >= 1) {
+    wrap_loaded_module_slot(L, nargs + 1, mod_lower, wrapped_http);
   }
+  if (wrapped_http || may_be_http_mod_name(mod_lower)) try_hook_native_net();
   patch_socket_metatables(L);
   g_lua.settop(L, nargs + nres);
   return nres;
@@ -3316,7 +3860,7 @@ int lua_dg_loader_wrapper(lua_State* L)
   return nres;
 }
 
-void install_lua_state_guards(lua_State* L, std::string_view label)
+void install_lua_state_guards(lua_State* L, std::string_view label, bool from_chunk_load = false)
 {
   if (!L || !has_lua_wrap_api() || !dg_standalone::core::is_enabled() || g_in_lua_guard) return;
 
@@ -3345,7 +3889,9 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   int saved_top = 0;
   std::string resolved_label = clean_label;
-  bool has_this_script = false, has_ev = false, has_dlg = false, has_require = false, is_trusted_or_lib = false;
+  bool has_this_script = false, has_ev = false, has_dlg = false, has_require = false;
+  bool has_string_char = false, has_table_concat = false, is_trusted_or_lib = false;
+  int loaders_count = 0;
   bool is_effil_child = false;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -3423,24 +3969,29 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
       wrap_global("loadfile", lua_dg_loadfile_wrapper);
       wrap_global("dofile", lua_dg_loadfile_wrapper);
 
-      auto wrap_sub_fn = [&](const char* tbl_name, const char* fn_name, lua_CFunction wrapper) {
+      auto wrap_sub_fn = [&](const char* tbl_name, const char* fn_name, lua_CFunction wrapper) -> bool {
+        bool present = false;
         g_lua.getfield(L, LUA_GLOBALSINDEX, tbl_name);
         if (g_lua.type(L, -1) == LUA_TTABLE) {
           g_lua.getfield(L, -1, fn_name);
-          if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != wrapper)) {
-            g_lua.pushcclosure(L, wrapper, 1);
-            g_lua.setfield(L, -2, fn_name);
+          if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+            present = true;
+            if (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != wrapper) {
+              g_lua.pushcclosure(L, wrapper, 1);
+              g_lua.setfield(L, -2, fn_name);
+            }
           }
         }
         g_lua.settop(L, saved_top);
+        return present;
       };
       wrap_sub_fn("os", "execute", lua_dg_exec_wrapper);
       wrap_sub_fn("io", "popen", lua_dg_exec_wrapper);
       wrap_sub_fn("coroutine", "create", lua_dg_coroutine_create_wrapper);
       wrap_sub_fn("coroutine", "resume", lua_dg_coroutine_resume_wrapper);
-      wrap_sub_fn("string", "char", lua_dg_string_char_wrapper);
+      has_string_char = wrap_sub_fn("string", "char", lua_dg_string_char_wrapper);
       wrap_sub_fn("string", "reverse", lua_dg_string_reverse_wrapper);
-      wrap_sub_fn("table", "concat", lua_dg_table_concat_wrapper);
+      has_table_concat = wrap_sub_fn("table", "concat", lua_dg_table_concat_wrapper);
 
       for (const char* gmod : { "requests", "http", "https", "socket", "ssl", "copas" }) {
         g_lua.getfield(L, LUA_GLOBALSINDEX, gmod);
@@ -3449,6 +4000,9 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
       }
       g_lua.getfield(L, LUA_GLOBALSINDEX, "ltn12");
       if (g_lua.type(L, -1) == LUA_TTABLE) wrap_ltn12_table(L, -1);
+      g_lua.settop(L, saved_top);
+      g_lua.getfield(L, LUA_GLOBALSINDEX, "effil");
+      if (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA) wrap_effil_module(L, -1);
       g_lua.settop(L, saved_top);
 
       g_lua.getfield(L, LUA_GLOBALSINDEX, "package");
@@ -3467,6 +4021,11 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
           for (const char* lmod : { "ltn12", "lib.ltn12" }) {
             g_lua.getfield(L, loaded_idx, lmod);
             if (g_lua.type(L, -1) == LUA_TTABLE) wrap_ltn12_table(L, -1);
+            g_lua.settop(L, loaded_idx);
+          }
+          for (const char* emod : { "effil", "lib.effil" }) {
+            g_lua.getfield(L, loaded_idx, emod);
+            if (g_lua.type(L, -1) == LUA_TTABLE || g_lua.type(L, -1) == LUA_TUSERDATA) wrap_effil_module(L, -1);
             g_lua.settop(L, loaded_idx);
           }
           g_lua.getfield(L, loaded_idx, "ffi");
@@ -3491,6 +4050,32 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
             if (g_lua.type(L, -1) == LUA_TTABLE) wrap_http_module_table(L, -1);
             g_lua.settop(L, loaded_idx);
           }
+          if (g_lua.next) {
+            int iter = 0;
+            g_lua.pushnil(L);
+            while (iter++ < 256 && g_lua.next(L, loaded_idx) != 0) {
+              int val_idx = g_lua.gettop(L);
+              int key_idx = val_idx - 1;
+              if (g_lua.type(L, key_idx) == LUA_TSTRING) {
+                size_t klen = 0;
+                const char* ks = g_lua.tolstring(L, key_idx, &klen);
+                if (ks && klen > 0) {
+                  std::string kl = to_lower(std::string_view(ks, klen));
+                  if (kl != "_g" && kl != "package" && kl != "string" && kl != "table"
+                      && kl != "os" && kl != "io" && kl != "math" && kl != "debug"
+                      && kl != "coroutine" && kl != "bit" && kl != "jit") {
+                    int vt = g_lua.type(L, val_idx);
+                    if (vt == LUA_TTABLE || vt == LUA_TUSERDATA) {
+                      bool dummy_http = false;
+                      wrap_loaded_module_slot(L, val_idx, kl, dummy_http);
+                    }
+                  }
+                }
+              }
+              g_lua.settop(L, key_idx);
+            }
+            g_lua.settop(L, loaded_idx);
+          }
         }
         g_lua.settop(L, pkg_idx);
         if (g_lua.rawgeti) {
@@ -3505,6 +4090,7 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
                   g_lua.settop(L, loaders_idx);
                   break;
                 }
+                if (i > loaders_count) loaders_count = i;
                 if (fn_t == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_loader_wrapper)) {
                   g_lua.pushinteger(L, i);
                   g_lua.pushvalue(L, -2);
@@ -3566,8 +4152,13 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
   }
 
   // effil worker states are constructed via luaL_newstate() BEFORE open_libraries() and register_packages();
-  // do not mark them fully guarded until `require` actually exists in the worker state.
-  bool ready_to_finalize = (has_ev || has_dlg || (is_effil_child && has_require));
+  // do not mark them fully guarded during open_libraries() right after luaopen_package, because
+  // table/io/os/string and MonetLoader's custom package.loaders[5] are registered afterwards.
+  bool ready_to_finalize = (has_ev || has_dlg);
+  if (!ready_to_finalize && is_effil_child) {
+    ready_to_finalize = (from_chunk_load && has_require)
+        || (has_require && has_string_char && has_table_concat && loaders_count >= 5);
+  }
   int probes = 0;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -3688,7 +4279,7 @@ void post_load_chunk_guard(lua_State* L, std::string_view label, const std::stri
   if (dg_standalone::core::is_lib_path(label)) {
     if (is_net_lib_label(label)) uncache_guarded_state(L);
   } else if (sha256_hex.empty() || !dg_standalone::core::is_chunk_trusted(label, sha256_hex)) {
-    install_lua_state_guards(L, label);
+    install_lua_state_guards(L, label, true);
   }
 }
 
@@ -4088,6 +4679,7 @@ bool try_hook_luajit()
       g_lua.rawgeti = reinterpret_cast<decltype(g_lua.rawgeti)>(find_sym("lua_rawgeti"));
       g_lua.rawset = reinterpret_cast<decltype(g_lua.rawset)>(find_sym("lua_rawset"));
       g_lua.replace = reinterpret_cast<decltype(g_lua.replace)>(find_sym("lua_replace"));
+      g_lua.insert = reinterpret_cast<decltype(g_lua.insert)>(find_sym("lua_insert"));
       g_lua.createtable = reinterpret_cast<decltype(g_lua.createtable)>(find_sym("lua_createtable"));
       g_lua.getmetatable = reinterpret_cast<decltype(g_lua.getmetatable)>(find_sym("lua_getmetatable"));
       g_lua.setmetatable = reinterpret_cast<decltype(g_lua.setmetatable)>(find_sym("lua_setmetatable"));
