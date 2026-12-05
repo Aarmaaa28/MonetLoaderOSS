@@ -28,6 +28,7 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
