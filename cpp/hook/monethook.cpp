@@ -38,7 +38,10 @@ void clear_cache(void* start, std::size_t len)
 
 void protect_memory(void* dest, std::size_t size, int prot)
 {
-  static std::size_t page_size = sysconf(_SC_PAGE_SIZE);
+  static std::size_t page_size = []() -> std::size_t {
+    long ps = sysconf(_SC_PAGE_SIZE);
+    return ps > 0 ? static_cast<std::size_t>(ps) : 4096u;
+  }();
   static auto page_size_mask = ~static_cast<uintptr_t>(page_size - 1);
 
   void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dest) & page_size_mask);
@@ -53,7 +56,7 @@ void monethook::detail::write_code(void* dest, const void* src, std::size_t size
 {
   protect_memory(dest, size, PROT_READ | PROT_WRITE | PROT_EXEC);
   std::memcpy(dest, src, size);
-  // protect_memory(start, size, PROT_READ | PROT_EXEC);
+  clear_cache(dest, size);
 }
 
 void monethook::detail::write_got(void* dest, const void* src, std::size_t size)
@@ -124,6 +127,7 @@ monethook::detail::hook_result monethook::detail::unhook(void* symbol)
 
 void monethook::library_map::snapshot()
 {
+  std::lock_guard<std::recursive_mutex> lock(mutex());
   auto& map = get();
   map.clear();
   std::ifstream ifs { "/proc/self/maps" };
@@ -198,7 +202,7 @@ std::pair<monethook::scanner::result, std::uintptr_t> monethook::scanner::patter
         if (i == '?') {
           current_byte.first_nibble_any = true;
         } else {
-          current_byte.byte |= char_to_hex(i) << 4;
+          current_byte.byte |= static_cast<std::uint8_t>(char_to_hex(i) << 4);
         }
       } else {
         if (i == '?') {
@@ -217,6 +221,9 @@ std::pair<monethook::scanner::result, std::uintptr_t> monethook::scanner::patter
       read = 0;
     }
   }
+
+  if (bytes.empty())
+    return { monethook::scanner::result::match_not_found, 0 };
 
   std::size_t j = 0;
   std::uintptr_t match = 0;
@@ -265,12 +272,16 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
 
       ElfW(Phdr) pht;
       for (std::size_t i = 0; i < hdr.e_phnum; ++i) {
-        if (!ifs.seekg(hdr.e_phoff + static_cast<std::ifstream::off_type>(i) * sizeof(pht), std::ios::beg)
+        auto ph_off = static_cast<std::ifstream::off_type>(hdr.e_phoff)
+            + static_cast<std::ifstream::off_type>(i * sizeof(pht));
+        if (!ifs.seekg(ph_off, std::ios::beg)
             || !ifs.read(reinterpret_cast<char*>(&pht), sizeof(pht))) {
           break;
         }
 
-        min_va = std::min<std::uintptr_t>(min_va, pht.p_vaddr);
+        if (pht.p_type == PT_LOAD) {
+          min_va = std::min<std::uintptr_t>(min_va, pht.p_vaddr);
+        }
 
         if (pht.p_type != PT_DYNAMIC)
           continue;
@@ -278,6 +289,9 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
       }
 
       if (dyn_va != 0) {
+        if (min_va == std::numeric_limits<std::uintptr_t>::max()) {
+          min_va = 0;
+        }
         dyn = reinterpret_cast<ElfW(Dyn)*>(&lib[dyn_va - min_va]);
       }
     }
@@ -286,21 +300,30 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
   ifs.close();
 
   // fallback: assume phoff == vaddroff (in most cases true)
-  if (!dyn) {
+  if (!dyn && lib != nullptr) {
     ElfW(Addr) dyn_va = 0;
 
     auto* hdr = reinterpret_cast<ElfW(Ehdr)*>(lib);
-    auto* pht = reinterpret_cast<ElfW(Phdr)*>(&lib[hdr->e_phoff]);
-    for (std::size_t i = 0; i < hdr->e_phnum; ++i, ++pht) {
-      min_va = std::min<std::uintptr_t>(min_va, pht->p_vaddr);
+    if (hdr->e_ident[EI_MAG0] == ELFMAG0 && hdr->e_ident[EI_MAG1] == ELFMAG1
+        && hdr->e_ident[EI_MAG2] == ELFMAG2 && hdr->e_ident[EI_MAG3] == ELFMAG3
+        && hdr->e_phoff != 0 && hdr->e_phnum != 0) {
+      auto* pht = reinterpret_cast<ElfW(Phdr)*>(&lib[hdr->e_phoff]);
+      for (std::size_t i = 0; i < hdr->e_phnum; ++i, ++pht) {
+        if (pht->p_type == PT_LOAD) {
+          min_va = std::min<std::uintptr_t>(min_va, pht->p_vaddr);
+        }
 
-      if (pht->p_type != PT_DYNAMIC)
-        continue;
-      dyn_va = pht->p_vaddr;
-    }
+        if (pht->p_type != PT_DYNAMIC)
+          continue;
+        dyn_va = pht->p_vaddr;
+      }
 
-    if (dyn_va != 0) {
-      dyn = reinterpret_cast<ElfW(Dyn)*>(&lib[dyn_va - min_va]);
+      if (dyn_va != 0) {
+        if (min_va == std::numeric_limits<std::uintptr_t>::max()) {
+          min_va = 0;
+        }
+        dyn = reinterpret_cast<ElfW(Dyn)*>(&lib[dyn_va - min_va]);
+      }
     }
   }
 

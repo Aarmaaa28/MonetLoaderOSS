@@ -1,0 +1,136 @@
+name: Build DialogGuard
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: CMake build type
+        required: false
+        default: Release
+        type: choice
+        options:
+          - Release
+          - Debug
+
+jobs:
+  build:
+    name: Build (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi:
+          - armeabi-v7a
+          - arm64-v8a
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - name: Resolve Android NDK path
+        run: |
+          NDK_PATH="${{ steps.setup-ndk.outputs.ndk-path }}"
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -f "$NDK_PATH/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK toolchain not found!" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_PATH"
+
+      - name: Configure CMake
+        run: |
+          BUILD_TYPE="${{ inputs.build_type || 'Release' }}"
+          cmake -S . -B "build-${{ matrix.abi }}" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM=android-21 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
+
+      - name: Build libdialogguard.so
+        run: |
+          set -o pipefail
+          if ! cmake --build "build-${{ matrix.abi }}" --target dialogguard --parallel 2>&1 | tee "build-${{ matrix.abi }}.log"; then
+            grep -E "error:|FAILED:|undefined reference|ld\.lld:" "build-${{ matrix.abi }}.log" | tail -n 10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+
+      - name: Verify ELF dependencies & exports
+        run: |
+          READELF="$(find "$ANDROID_NDK/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
+          NM="$(find "$ANDROID_NDK/toolchains/llvm/prebuilt" -name llvm-nm | head -n 1)"
+          DG_SO="build-${{ matrix.abi }}/libdialogguard.so"
+
+          echo "=== libdialogguard.so NEEDED ==="
+          "$READELF" -d "$DG_SO" | grep NEEDED
+          if "$READELF" -d "$DG_SO" | grep -E "NEEDED.*(luajit|monetloader|c\+\+_shared|ssl|crypto|bass)"; then
+            echo "Unexpected DT_NEEDED in libdialogguard.so!" >&2
+            exit 1
+          fi
+
+          echo "=== libdialogguard.so key exports ==="
+          "$NM" -D "$DG_SO" | grep -E "(__GetModInfo|OnModPreLoad|OnModLoad|OnAllModsLoaded|OnModUnload|JNI_OnLoad|DialogGuard_GetAPI)"
+          for sym in __GetModInfo OnModPreLoad OnModLoad OnAllModsLoaded OnModUnload JNI_OnLoad DialogGuard_GetAPI; do
+            "$NM" -D "$DG_SO" | grep -q " T $sym" || { echo "Missing export $sym" >&2; exit 1; }
+          done
+
+      - name: Stage artifact
+        run: |
+          DG_OUT="out-dg/${{ matrix.abi }}"
+          mkdir -p "$DG_OUT/libs/${{ matrix.abi }}" "$DG_OUT/include"
+          cp "build-${{ matrix.abi }}/libdialogguard.so" "$DG_OUT/libs/${{ matrix.abi }}/libdialogguard.so"
+          cp "cpp/security/standalone/dialog_guard_api.h" "$DG_OUT/include/dialog_guard_api.h"
+          ls -lh "$DG_OUT/libs/${{ matrix.abi }}"
+
+      - name: Upload standalone dialogguard-${{ matrix.abi }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dialogguard-${{ matrix.abi }}
+          path: out-dg/${{ matrix.abi }}
+          if-no-files-found: error
+
+  package:
+    name: Package Combined Artifacts
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Combine ABIs
+        run: |
+          mkdir -p combined-dg/libs combined-dg/include
+          cp -r artifacts/dialogguard-armeabi-v7a/libs/armeabi-v7a combined-dg/libs/
+          cp -r artifacts/dialogguard-arm64-v8a/libs/arm64-v8a combined-dg/libs/
+          cp artifacts/dialogguard-arm64-v8a/include/dialog_guard_api.h combined-dg/include/
+          find combined-dg -maxdepth 3 -ls
+
+      - name: Upload combined standalone dialogguard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dialogguard-all
+          path: combined-dg
+          if-no-files-found: error

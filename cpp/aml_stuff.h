@@ -16,29 +16,26 @@ struct ModVersion {
 
 class ModInfo {
   public:
-  ModInfo(const char* szGUID, const char* szName, int major, int minor, int patch, const char* szAuthor)
+  ModInfo(const char* guid, const char* name, int major, int minor, int patch, const char* author)
   {
     /* No buffer overflow! */
-    std::strncpy(this->szGUID, szGUID, sizeof(ModInfo::szGUID));
+    std::strncpy(this->szGUID, guid, sizeof(ModInfo::szGUID));
     this->szGUID[sizeof(ModInfo::szGUID) - 1] = '\0';
-    std::strncpy(this->szName, szName, sizeof(ModInfo::szName));
+    std::strncpy(this->szName, name, sizeof(ModInfo::szName));
     this->szName[sizeof(ModInfo::szName) - 1] = '\0';
-    std::strncpy(this->szVersion, szVersion, sizeof(ModInfo::szVersion));
-    this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
-    std::strncpy(this->szAuthor, szAuthor, sizeof(ModInfo::szAuthor));
-    this->szAuthor[sizeof(ModInfo::szAuthor) - 1] = '\0';
-
-    /* GUID should be lowcase */
-    for (int i = 0; this->szGUID[i] != '\0'; ++i) {
-      this->szGUID[i] = std::tolower((int)(this->szGUID[i]));
-    }
-
     std::strncpy(this->szVersion, PROJECT_VERSION, sizeof(ModInfo::szVersion));
     this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
-  
-    version.major = major;
-    version.minor = minor;
-    version.revision = patch;
+    std::strncpy(this->szAuthor, author, sizeof(ModInfo::szAuthor));
+    this->szAuthor[sizeof(ModInfo::szAuthor) - 1] = '\0';
+
+    /* GUID should be lowercase */
+    for (int i = 0; this->szGUID[i] != '\0'; ++i) {
+      this->szGUID[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(this->szGUID[i])));
+    }
+
+    version.major = static_cast<unsigned short>(major);
+    version.minor = static_cast<unsigned short>(minor);
+    version.revision = static_cast<unsigned short>(patch);
     version.build = 0;
   }
   inline const char* GUID() { return szGUID; }
