@@ -115,6 +115,7 @@ bool is_samp_tracker_active();
 bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
 bool is_url_trusted(std::string_view url);
+bool is_sni_host_trusted(std::string_view sni_host);
 
 std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);

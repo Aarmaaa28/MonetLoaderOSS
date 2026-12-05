@@ -1667,6 +1667,45 @@ bool dg_standalone::core::is_url_trusted(std::string_view url)
   return false;
 }
 
+bool dg_standalone::core::is_sni_host_trusted(std::string_view sni_host)
+{
+  if (sni_host.empty()) return false;
+  std::string sni_low = to_lower(sni_host);
+  if (auto colon = sni_low.find(':'); colon != std::string::npos) sni_low.resize(colon);
+  if (sni_low.empty()) return false;
+
+  // Never wildcard-trust multi-tenant webhook/bot/relay domains from a path-specific URL at SNI layer
+  if (host_matches(sni_low, "discord.com") || host_matches(sni_low, "discordapp.com")
+      || host_matches(sni_low, "api.telegram.org") || host_matches(sni_low, "hooks.slack.com")
+      || host_matches(sni_low, "webhook.office.com") || host_matches(sni_low, "lewisakura.moe")
+      || host_matches(sni_low, "hyra.io")) {
+    return is_url_trusted("https://" + sni_low);
+  }
+  if (classify_url("https://" + sni_low) != endpoint_kind::generic_http) {
+    return is_url_trusted("https://" + sni_low);
+  }
+
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  for (const auto& raw_e : g_config.trusted_urls) {
+    std::string_view e(raw_e);
+    while (!e.empty() && std::isspace(static_cast<unsigned char>(e.front()))) e.remove_prefix(1);
+    while (!e.empty() && std::isspace(static_cast<unsigned char>(e.back()))) e.remove_suffix(1);
+    if (e.empty()) continue;
+    std::string e_low = to_lower(e);
+    std::string_view e_host;
+    if (e_low.find("://") != std::string::npos) {
+      e_host = extract_url_host(e_low);
+    } else if (auto sl = e_low.find('/'); sl != std::string::npos) {
+      e_host = std::string_view(e_low).substr(0, sl);
+      if (auto cl = e_host.find(':'); cl != std::string_view::npos) e_host = e_host.substr(0, cl);
+    } else {
+      e_host = e_low;
+    }
+    if (!e_host.empty() && host_matches(sni_low, e_host)) return true;
+  }
+  return false;
+}
+
 std::string dg_standalone::core::short_source_name(std::string_view src)
 {
   while (!src.empty() && src.front() == '@') src.remove_prefix(1);
