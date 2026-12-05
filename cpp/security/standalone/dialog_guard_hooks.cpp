@@ -72,6 +72,8 @@ struct {
   void (*settop)(lua_State*, int) = nullptr;
   int (*checkstack)(lua_State*, int) = nullptr;
   int (*type)(lua_State*, int) = nullptr;
+  int (*getstack)(lua_State*, int, lua_Debug*) = nullptr;
+  int (*getinfo)(lua_State*, const char*, lua_Debug*) = nullptr;
   const char* (*tolstring)(lua_State*, int, size_t*) = nullptr;
   lua_Integer (*tointeger)(lua_State*, int) = nullptr;
   int (*toboolean)(lua_State*, int) = nullptr;
@@ -117,6 +119,57 @@ std::string get_state_label(lua_State* L)
   std::lock_guard<std::mutex> lock(g_states_mutex);
   auto it = g_guarded_states.find(L);
   return it != g_guarded_states.end() ? it->second : std::string("lua_state");
+}
+
+std::string lua_source_label(const lua_Debug& frame)
+{
+  if (!frame.what || std::strcmp(frame.what, "C") == 0 || !frame.source) return {};
+
+  std::string_view source(frame.source);
+  if (!source.empty() && (source.front() == '@' || source.front() == '=')) source.remove_prefix(1);
+  if (source.empty() || source == "[C]") return {};
+  return std::string(source);
+}
+
+std::string lua_function_source(lua_State* L, int function_index)
+{
+  if (!L || !g_lua.getinfo || !g_lua.gettop || !g_lua.settop || !g_lua.pushvalue || !g_lua.type) return {};
+
+  const int saved_top = g_lua.gettop(L);
+  if (function_index <= 0 || function_index > saved_top || g_lua.type(L, function_index) != LUA_TFUNCTION) return {};
+  g_lua.pushvalue(L, function_index);
+  lua_Debug frame {};
+  const int found = g_lua.getinfo(L, ">S", &frame);
+  g_lua.settop(L, saved_top);
+  return found ? lua_source_label(frame) : std::string {};
+}
+
+std::string active_lua_source(lua_State* L)
+{
+  if (!L || !g_lua.getstack || !g_lua.getinfo) return {};
+
+  for (int level = 0; level < 32; ++level) {
+    lua_Debug frame {};
+    if (!g_lua.getstack(L, level, &frame)) break;
+    if (!g_lua.getinfo(L, "S", &frame)) continue;
+    std::string source = lua_source_label(frame);
+    if (!source.empty()) return source;
+  }
+  return {};
+}
+
+std::string lua_context_label(lua_State* L)
+{
+  std::string source = active_lua_source(L);
+  return source.empty() ? get_state_label(L) : source;
+}
+
+std::string pending_lua_call_label(lua_State* L, int nargs, const char* fallback)
+{
+  std::string source;
+  if (L && g_lua.gettop) source = lua_function_source(L, g_lua.gettop(L) - nargs);
+  if (source.empty()) source = active_lua_source(L);
+  return source.empty() ? std::string(fallback) : source;
 }
 
 int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
@@ -299,7 +352,7 @@ bool check_and_record_url(lua_State* L, std::string_view raw, std::string_view l
     eps.push_back({ dg_standalone::endpoint_kind::generic_http, std::string(raw), {}, std::string(layer) });
   }
   bool block = false;
-  std::string label = get_state_label(L);
+  std::string label = lua_context_label(L);
   for (const auto& ep : eps) {
     bool blk = dg_standalone::core::should_block_endpoint(ep);
     if (dg_standalone::core::capture_webhooks() || blk) {
@@ -462,7 +515,7 @@ int lua_dg_sock_send_wrapper(lua_State* L)
   if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
     size_t len = 0;
     const char* data = g_lua.tolstring(L, 2, &len);
-    if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L))) {
+    if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", lua_context_label(L))) {
       g_lua.pushnil(L);
       g_lua.pushstring(L, "closed");
       return 2;
@@ -829,7 +882,8 @@ int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc)
 int h_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc)
 {
   if (!g_in_lua_guard && L && L != g_last_guarded_state.load(std::memory_order_relaxed)) {
-    install_lua_state_guards(L, "lua_pcall");
+    std::string label = pending_lua_call_label(L, nargs, "lua_pcall");
+    install_lua_state_guards(L, label);
   }
   return o_lua_pcall(L, nargs, nresults, errfunc);
 }
@@ -847,7 +901,8 @@ monethook::hook<void(lua_State*, int, int)> o_lua_call;
 void h_lua_call(lua_State* L, int nargs, int nresults)
 {
   if (!g_in_lua_guard && L && L != g_last_guarded_state.load(std::memory_order_relaxed)) {
-    install_lua_state_guards(L, "lua_call");
+    std::string label = pending_lua_call_label(L, nargs, "lua_call");
+    install_lua_state_guards(L, label);
   }
   o_lua_call(L, nargs, nresults);
 }
@@ -918,6 +973,8 @@ bool try_hook_luajit()
       g_lua.settop = reinterpret_cast<decltype(g_lua.settop)>(dlsym(h, "lua_settop"));
       g_lua.checkstack = reinterpret_cast<decltype(g_lua.checkstack)>(dlsym(h, "lua_checkstack"));
       g_lua.type = reinterpret_cast<decltype(g_lua.type)>(dlsym(h, "lua_type"));
+      g_lua.getstack = reinterpret_cast<decltype(g_lua.getstack)>(dlsym(h, "lua_getstack"));
+      g_lua.getinfo = reinterpret_cast<decltype(g_lua.getinfo)>(dlsym(h, "lua_getinfo"));
       g_lua.tolstring = reinterpret_cast<decltype(g_lua.tolstring)>(dlsym(h, "lua_tolstring"));
       g_lua.tointeger = reinterpret_cast<decltype(g_lua.tointeger)>(dlsym(h, "lua_tointeger"));
       g_lua.toboolean = reinterpret_cast<decltype(g_lua.toboolean)>(dlsym(h, "lua_toboolean"));
