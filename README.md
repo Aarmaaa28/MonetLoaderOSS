@@ -23,7 +23,7 @@ The Lua companion is included in the CI artifact because MonetLoader loads scrip
 ## Files and settings
 
 - Configuration: `<storage>/<loader>/security/DialogGuard.json` (or `<aml_config>/DialogGuard.json`). An existing lowercase `dialog_guard.json` is migrated on startup.
-- Log: `<storage>/<loader>/logs/DialogGuard.logs` (or `<aml_config>/DialogGuard.logs`). URL credentials and paths are redacted in logs and chat alerts. Alerts include the script basename when the runtime provides it; native request-layer detections may not identify a script.
+- Log: `<storage>/<loader>/logs/DialogGuard.logs` (or `<aml_config>/DialogGuard.logs`). Logs and chat alerts include the full detected URL, including path and query. Treat them as sensitive if URLs contain credentials or tokens. Alerts include the script basename when the runtime provides it; native request-layer detections may not identify a script.
 - `automatically_unload_detected_scripts` defaults to `true`.
 - `block_detected_urls` defaults to `true`.
 

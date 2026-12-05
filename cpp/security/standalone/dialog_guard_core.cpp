@@ -107,20 +107,6 @@ bool is_url_char(unsigned char c)
 constexpr std::size_t kSampChatMessageLimit = 144;
 constexpr std::string_view kSampChatPrefix = "[DialogGuard] ";
 
-std::string redact_url_for_log(std::string_view url)
-{
-  const std::size_t scheme_end = url.find("://");
-  if (scheme_end == std::string_view::npos) return "<redacted URL>";
-  const std::size_t authority_start = scheme_end + 3;
-  const std::size_t suffix_start = url.find_first_of("/?#", authority_start);
-  const std::size_t authority_end = suffix_start == std::string_view::npos ? url.size() : suffix_start;
-  std::string safe(url.substr(0, authority_end));
-  const std::size_t user_info = safe.find('@', authority_start);
-  if (user_info != std::string::npos) safe.erase(authority_start, user_info - authority_start + 1);
-  if (suffix_start != std::string_view::npos) safe += "/<redacted>";
-  return safe;
-}
-
 std::string script_name_from_context(std::string_view context)
 {
   std::string path(context);
@@ -1010,17 +996,16 @@ void dg_standalone::core::record_detected_url(const detected_url& url, std::stri
   g_detected_urls_count.fetch_add(1, std::memory_order_relaxed);
   if (!is_new && !blocked) return;
 
-  const std::string safe_url = redact_url_for_log(url.url);
   const std::string script_name = script_name_from_context(source);
   if (blocked) {
-    log_warn("Blocked a URL request from '%s' through %s. Logged URL: %s.", script_name.c_str(),
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), safe_url.c_str());
+    log_warn("Blocked a URL request from '%s' through %s. URL: %s.", script_name.c_str(),
+        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), url.url.c_str());
   } else {
-    log_info("Detected a URL in '%s' through %s. Logged URL: %s.", script_name.c_str(),
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), safe_url.c_str());
+    log_info("Detected a URL in '%s' through %s. URL: %s.", script_name.c_str(),
+        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), url.url.c_str());
   }
 
-  if (is_new || blocked) send_url_alert(script_name, safe_url, blocked);
+  if (is_new || blocked) send_url_alert(script_name, url.url, blocked);
   if (blocked) show_toast(true, "DialogGuard blocked a URL request.");
 }
 
