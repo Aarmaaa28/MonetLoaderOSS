@@ -1153,8 +1153,21 @@ bool has_discord_or_exfil_payload(std::string_view text)
     return true;
   }
   bool has_samp_ctx = contains_any(l, { "dialog", "editbox", "samp", "nick", "server_ip", "serverip", "monetloader" });
-  bool has_cred = contains_any(l, { "password", "passwd", "sandi", "kata sandi", "pin", "otp", "token", "parol" });
+  bool has_cred = contains_any(l, {
+      "password", "passwd", "sandi", "kata sandi", "pin", "otp", "token", "parol",
+      "\"pass\"", "pass=", "\"pwd\"", "pwd=", "\"dialog_response\"", "\"inputtext\""
+  });
   return has_samp_ctx && has_cred;
+}
+
+bool is_bare_host_or_root_url(std::string_view url)
+{
+  std::size_t pos = url.find("://");
+  if (pos == std::string_view::npos) return false;
+  pos += 3;
+  std::size_t slash = url.find('/', pos);
+  if (slash == std::string_view::npos) return true;
+  return slash + 1 == url.size();
 }
 
 dg_standalone::endpoint_kind classify_url(std::string_view url)
@@ -1178,21 +1191,28 @@ dg_standalone::endpoint_kind classify_url(std::string_view url)
 
   for (const char* relay_host : {
       "webhook.site", "pipedream.net", "requestbin.com", "requestbin.net",
-      "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com",
+      "ngrok.io", "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "trycloudflare.com",
+      "cfargotunnel.com", "cloudflared.net", "loca.lt", "pinggy.link", "bore.pub",
       "workers.dev", "pages.dev", "vercel.app", "onrender.com", "railway.app", "fly.dev",
       "replit.dev", "replit.co", "glitch.me", "herokuapp.com", "netlify.app",
-      "duckdns.org", "serveo.net", "localto.net"
+      "deno.dev", "val.run", "koyeb.app", "cyclic.app", "pythonanywhere.com",
+      "000webhostapp.com", "infinityfreeapp.com", "serv00.net", "ct8.pl", "rf.gd",
+      "duckdns.org", "serveo.net", "localto.net", "hooks.zapier.com", "maker.ifttt.com",
+      "rentry.co", "rentry.org", "pastefy.app", "dpaste.org", "dpaste.com", "justpaste.it", "controlc.com"
   }) {
     if (host_matches(host, relay_host)) return dg_standalone::endpoint_kind::relay_or_tunnel;
   }
   if ((host_matches(host, "supabase.co") && l.find("/functions/") != std::string::npos)
       || (host_matches(host, "pastebin.com") && l.find("/raw/") != std::string::npos)
       || (host_matches(host, "hastebin.com") && l.find("/raw/") != std::string::npos)
-      || contains_any(l, { "discord-api", "/relay", "/forward" })) {
+      || contains_any(l, { "discord-api", "/relay", "/forward", "webhook-proxy", "discord-webhook", "hookrelay" })) {
     return dg_standalone::endpoint_kind::relay_or_tunnel;
   }
   if (is_raw_public_ip_url(l)
-      || contains_any(l, { "stealer", "exfil", "/gate.php", "/panel/", "/log.php", "/api/log", "/api/send", "/api/discord", "/api/telegram" })) {
+      || contains_any(l, {
+          "stealer", "exfil", "/gate.php", "/panel/", "/log.php", "/sendlog",
+          "/webhook.php", "/api/log", "/api/send", "/api/discord", "/api/telegram", "/api/webhook"
+      })) {
     return dg_standalone::endpoint_kind::suspicious_ip_or_panel;
   }
   return dg_standalone::endpoint_kind::generic_http;
@@ -1746,7 +1766,6 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
     std::string_view url, std::string_view method, std::string_view body_or_headers,
     bool caller_tainted, bool is_tls, std::string_view layer)
 {
-  (void)is_tls;
   std::vector<extracted_endpoint> out;
   std::unordered_set<std::string> seen;
 
@@ -1781,6 +1800,22 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
     std::string low_method = to_lower(method);
     bool is_write = (low_method == "post" || low_method == "put" || low_method == "patch" || low_method == "delete");
     bool trusted = is_url_trusted(url);
+
+    if (kind == endpoint_kind::generic_http && !trusted && is_tls && is_bare_host_or_root_url(low_url)
+        && (caller_tainted || is_dialog_window_hot() || layer == "tls_sni")) {
+      std::string_view host = extract_url_host(low_url);
+      if (host_matches(host, "discord.com") || host_matches(host, "discordapp.com")
+          || host_matches(host, "lewisakura.moe") || host_matches(host, "hyra.io")) {
+        kind = endpoint_kind::discord_webhook;
+        detail = "tls_sni_encrypted_payload";
+      } else if (host_matches(host, "api.telegram.org")) {
+        kind = endpoint_kind::telegram_bot_api;
+        detail = "tls_sni_encrypted_payload";
+      } else if (host_matches(host, "hooks.slack.com")) {
+        kind = endpoint_kind::slack_webhook;
+        detail = "tls_sni_encrypted_payload";
+      }
+    }
 
     if (kind == endpoint_kind::generic_http && !trusted) {
       if (has_discord_or_exfil_payload(body_or_headers) || has_discord_or_exfil_payload(url)) {
