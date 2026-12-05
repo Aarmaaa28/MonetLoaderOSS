@@ -1264,11 +1264,12 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
     combined_text.assign(data, scan_len);
   }
 
+  std::size_t pre_deobf = layers.size();
   deobfuscate_layers(combined_text, layers, seen_layers);
-  for (const auto& s : layers) {
-    if (s.size() < 65536 && combined_text.size() < kMaxStaticScanBytes * 2) {
+  for (std::size_t i = pre_deobf; i < layers.size(); ++i) {
+    if (layers[i].size() < 65536 && combined_text.size() < kMaxStaticScanBytes * 2) {
       combined_text.push_back('\n');
-      combined_text += s;
+      combined_text += layers[i];
     }
   }
 
