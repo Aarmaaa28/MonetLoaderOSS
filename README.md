@@ -5,7 +5,7 @@ DialogGuard is a standalone Android AML mod that protects SA-MP dialogs and moni
 ## Features
 
 - Protects server input dialogs from untrusted Lua calls, with configurable dialog modes and block/redact actions.
-- Detects any `http://` or `https://` URL found in a script or in an inspected network request. Detection is generic; there are no provider-specific URL rules.
+- Detects `http://` and `https://` URLs found in scripts or inspected network requests, except URLs on `wearedevs.net` and `luaobfuscator.com` (including their subdomains). Detection is otherwise generic; there are no provider-specific URL rules.
 - By default, queues automatic unloading for a detected script. For Lua detections, DialogGuard uses MonetLoader's `script.this.path` to identify the owner, resolves the exact live entry through `script.list()`, then calls `loaded:unload()` (queued by script ID). It never unloads itself or a different script. Automatic unloading can be turned off in `/dgd` settings.
 - Optionally blocks outbound requests whose HTTP/HTTPS destination URL is detected.
 - Scans Lua scripts at startup and reports findings without moving or deleting script files.
@@ -27,7 +27,7 @@ The Lua companion is included in the CI artifact because MonetLoader loads scrip
 - `automatically_unload_detected_scripts` defaults to `true`.
 - `block_detected_urls` defaults to `true`.
 
-A URL in a script may be legitimate, but this configuration treats every HTTP or HTTPS URL as a detection, as requested. Review the script or turn off automatic unload in `/dgd` if that behavior is too broad.
+A URL in a script may be legitimate. Except for the two domains listed above, every HTTP or HTTPS URL is treated as a detection. Review the script or turn off automatic unload in `/dgd` if that behavior is too broad.
 
 ## Build
 

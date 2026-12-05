@@ -60,6 +60,7 @@ void set_aml_paths(const std::string& data_path, const std::string& data_root_pa
 void set_toast_callback(void (*fn)(bool long_duration, const char* msg));
 void set_samp_chat_message_callback(void (*fn)(std::string_view text, std::uint32_t color));
 void samp_add_chat_message(std::string_view text, std::uint32_t color = 0xFFFFFF);
+void report_suspicious_script(std::string_view context);
 
 void init();
 void reload_config();

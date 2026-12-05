@@ -1,10 +1,11 @@
 script_name('DialogGuard')
-script_author('MonetLoader')
+script_author('Aarmaaa28')
 script_version('1.0.0')
 script_version_number(1)
-script_description('DialogGuard settings and detected-script unload control.')
+script_description('DialogGuard settings and suspicious-script unload controls.')
 
 local imgui = require 'mimgui'
+local chatPrefix = '{FFFFFF}[DialogGuard] {FF6B6B}'
 local windowOpen = imgui.new.bool(false)
 local protectionEnabled = imgui.new.bool(false)
 local autoUnload = imgui.new.bool(true)
@@ -66,7 +67,7 @@ end, function()
     api.set_action(dialogAction[0])
   end
 
-  imgui.TextWrapped('Any HTTP or HTTPS URL in a script can trigger detection. When automatic unload is on, only the matching MonetLoader script is unloaded.')
+  imgui.TextWrapped('URLs on wearedevs.net and luaobfuscator.com (including subdomains) are ignored. Other HTTP or HTTPS URLs can trigger an alert. If automatic unloading is enabled, DialogGuard unloads only the matching script.')
   imgui.Text('Changes are saved to DialogGuard.json.')
   imgui.End()
 end)
@@ -90,7 +91,7 @@ function main()
         if loaded ~= script.this and not loaded.dead and normalizePath(loaded.path) == path then
           local name = loaded.name
           loaded:unload()
-          sampAddChatMessage('[DialogGuard] Queued unload of ' .. name .. ' after a security detection.', 0xFF6B6B)
+          sampAddChatMessage(chatPrefix .. 'Queued ' .. name .. ' for unloading after a security alert.', 0xFF6B6B)
           break
         end
       end

@@ -21,6 +21,8 @@
 #include <mutex>
 #include <openssl/sha.h>
 #include <system_error>
+#include <sys/stat.h>
+#include <unordered_set>
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -104,8 +106,66 @@ bool is_url_char(unsigned char c)
       && c != ')' && c != ',' && c != ';' && c != '\\';
 }
 
+// Ignore these domains and their subdomains without matching lookalike suffixes.
+bool is_url_exempt_from_detection(std::string_view url)
+{
+  const std::size_t scheme_end = url.find("://");
+  if (scheme_end == std::string_view::npos) return false;
+
+  const std::size_t authority_begin = scheme_end + 3;
+  const std::size_t authority_end = url.find_first_of("/?#", authority_begin);
+  std::string_view authority = url.substr(authority_begin,
+      authority_end == std::string_view::npos ? std::string_view::npos : authority_end - authority_begin);
+  if (const std::size_t userinfo_end = authority.rfind('@'); userinfo_end != std::string_view::npos)
+    authority.remove_prefix(userinfo_end + 1);
+  if (authority.empty() || authority.front() == '[') return false;
+
+  const std::size_t port_begin = authority.find(':');
+  std::string_view host = authority.substr(0, port_begin);
+  while (!host.empty() && host.back() == '.') host.remove_suffix(1);
+  const std::string normalized_host = to_lower(host);
+  for (const std::string_view domain : { "wearedevs.net", "luaobfuscator.com" }) {
+    if (normalized_host == domain) return true;
+    if (normalized_host.size() > domain.size()
+        && normalized_host.compare(normalized_host.size() - domain.size(), domain.size(), domain) == 0
+        && normalized_host[normalized_host.size() - domain.size() - 1] == '.') return true;
+  }
+  return false;
+}
+
 constexpr std::size_t kSampChatMessageLimit = 144;
-constexpr std::string_view kSampChatPrefix = "[DialogGuard] ";
+constexpr std::size_t kSampChatBodyColorTagLength = 8;
+constexpr std::string_view kSampChatPrefix = "{FFFFFF}[DialogGuard] ";
+constexpr std::size_t kSampChatBodyLimit = kSampChatMessageLimit
+    - kSampChatPrefix.size() - kSampChatBodyColorTagLength;
+constexpr std::uint32_t kSampChatBlockedColor = 0xFF6B6B;
+constexpr std::uint32_t kSampChatWarningColor = 0xF1C40F;
+
+std::string samp_chat_color_tag(std::uint32_t color)
+{
+  static constexpr char hex[] = "0123456789ABCDEF";
+  std::string tag(kSampChatBodyColorTagLength, '0');
+  tag.front() = '{';
+  tag.back() = '}';
+  for (std::size_t i = 0; i < 6; ++i) {
+    const unsigned shift = static_cast<unsigned>((5 - i) * 4);
+    tag[i + 1] = hex[(color >> shift) & 0xF];
+  }
+  return tag;
+}
+
+std::string scan_file_identity(const std::filesystem::path& path)
+{
+  struct stat info {};
+  if (::stat(path.c_str(), &info) == 0 && info.st_ino != 0) {
+    return "inode:" + std::to_string(static_cast<unsigned long long>(info.st_dev)) + ":"
+        + std::to_string(static_cast<unsigned long long>(info.st_ino));
+  }
+
+  std::error_code ec;
+  const std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+  return "path:" + (ec ? path.lexically_normal() : canonical).generic_string();
+}
 
 std::string script_name_from_context(std::string_view context)
 {
@@ -120,23 +180,23 @@ std::string script_name_from_context(std::string_view context)
 
 void send_url_alert(std::string_view script_name, std::string_view url, bool blocked)
 {
-  const std::string lead = blocked ? "Blocked URL in " : "URL detected in ";
-  const std::size_t body_limit = kSampChatMessageLimit - kSampChatPrefix.size();
+  const std::string lead = blocked ? "Blocked a URL request from " : "Detected a URL in ";
+  const std::uint32_t color = blocked ? kSampChatBlockedColor : kSampChatWarningColor;
   std::string message = lead + std::string(script_name) + ": ";
-  if (message.size() + url.size() <= body_limit) {
+  if (message.size() + url.size() <= kSampChatBodyLimit) {
     message.append(url);
-    dg_standalone::core::samp_add_chat_message(message, blocked ? 0xFF6B6B : 0xF1C40F);
+    dg_standalone::core::samp_add_chat_message(message, color);
     return;
   }
 
-  if (message.size() > body_limit) message.resize(body_limit);
-  dg_standalone::core::samp_add_chat_message(message, blocked ? 0xFF6B6B : 0xF1C40F);
+  if (message.size() > kSampChatBodyLimit) message.resize(kSampChatBodyLimit);
+  dg_standalone::core::samp_add_chat_message(message, color);
   const std::string url_lead = "URL: ";
-  const std::size_t chunk_size = body_limit - url_lead.size();
+  const std::size_t chunk_size = kSampChatBodyLimit - url_lead.size();
   for (std::size_t offset = 0; offset < url.size(); offset += chunk_size) {
     std::string part = url_lead;
     part.append(url.substr(offset, chunk_size));
-    dg_standalone::core::samp_add_chat_message(part, blocked ? 0xFF6B6B : 0xF1C40F);
+    dg_standalone::core::samp_add_chat_message(part, color);
   }
 }
 
@@ -437,9 +497,15 @@ void dg_standalone::core::samp_add_chat_message(std::string_view text, std::uint
   if (!cb || text.empty()) return;
 
   std::string message(kSampChatPrefix);
-  const std::size_t max_body = kSampChatMessageLimit - message.size();
-  message.append(text.substr(0, max_body));
+  message.append(samp_chat_color_tag(color));
+  message.append(text.substr(0, kSampChatBodyLimit));
   cb(message, color);
+}
+
+void dg_standalone::core::report_suspicious_script(std::string_view context)
+{
+  samp_add_chat_message("A suspicious script was found: " + script_name_from_context(context) + ".",
+      kSampChatWarningColor);
 }
 
 void dg_standalone::core::log_info(const char* fmt, ...)
@@ -823,7 +889,8 @@ std::vector<dg_standalone::detected_url> dg_standalone::core::extract_urls(std::
       const std::size_t host_start = url.find("://") + 3;
       const std::size_t host_end = url.find_first_of("/?#", host_start);
       const std::size_t host_size = (host_end == std::string::npos ? url.size() : host_end) - host_start;
-      if (host_size == 0 || url.size() <= scheme.size() || !seen.insert(url).second) continue;
+      if (host_size == 0 || url.size() <= scheme.size() || is_url_exempt_from_detection(url)
+          || !seen.insert(url).second) continue;
       urls.push_back({ std::move(url), std::string(layer) });
     }
   }
@@ -878,8 +945,9 @@ std::vector<dg_standalone::detected_url> dg_standalone::core::analyze_http_paylo
   return urls;
 }
 
-bool dg_standalone::core::should_block_url(const detected_url&)
+bool dg_standalone::core::should_block_url(const detected_url& url)
 {
+  if (is_url_exempt_from_detection(url.url)) return false;
   std::lock_guard<std::mutex> lock(g_state_mutex);
   return g_config.enabled && g_config.mode != protection_mode::off && g_config.block_detected_urls;
 }
@@ -946,6 +1014,8 @@ void dg_standalone::core::scan_disk_scripts()
   std::error_code ec;
   std::size_t total = 0;
   std::size_t flagged = 0;
+  // Android storage aliases such as /sdcard and /storage/emulated/0 can expose the same files.
+  std::unordered_set<std::string> scanned_paths;
   for (const auto& root : g_storage_roots) {
     for (const char* sub : { "monetloader", "moonloader" }) {
       const std::filesystem::path directory = root / sub;
@@ -962,6 +1032,7 @@ void dg_standalone::core::scan_disk_scripts()
         if (!it->is_regular_file(ec)) continue;
         const std::string ext = to_lower(path.extension().string());
         if ((ext != ".lua" && ext != ".luac") || is_lib_path(path.generic_string())) continue;
+        if (!scanned_paths.insert(scan_file_identity(path)).second) continue;
 
         ++total;
         const auto result = inspect_file(path);
@@ -970,14 +1041,14 @@ void dg_standalone::core::scan_disk_scripts()
         log_warn("Found a suspicious script '%s' (%s).", path.c_str(), result.reason.c_str());
         request_script_unload(path.generic_string());
         if (result.urls.empty()) {
-          samp_add_chat_message("Suspicious script detected: " + path.filename().string() + ".", 0xF1C40F);
+          report_suspicious_script(path.filename().string());
         } else {
           for (const auto& url : result.urls) record_detected_url(url, path.generic_string(), false);
         }
       }
     }
   }
-  log_info("Startup scan finished: checked %zu scripts and found %zu suspicious scripts.", total, flagged);
+  log_info("Startup scan complete: checked %zu scripts and found %zu suspicious scripts.", total, flagged);
 }
 
 void dg_standalone::core::record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only)
@@ -995,7 +1066,7 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
 
 void dg_standalone::core::record_detected_url(const detected_url& url, std::string_view context, bool blocked)
 {
-  if (url.url.empty()) return;
+  if (url.url.empty() || is_url_exempt_from_detection(url.url)) return;
   const std::string source(context.empty() ? "unknown script" : context);
   const std::string key = url.url + "|" + source + (blocked ? "|blocked" : "|detected");
   bool is_new = false;

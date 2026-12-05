@@ -1046,8 +1046,7 @@ bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_
     dg_standalone::core::log_warn("Found a suspicious script '%.*s': %s.",
         static_cast<int>(context.size()), context.data(), result.reason.c_str());
     dg_standalone::core::request_script_unload(context);
-    const std::string name = std::filesystem::path(context).filename().string();
-    dg_standalone::core::samp_add_chat_message("Suspicious script detected: " + (name.empty() ? context : name) + ".", 0xF1C40F);
+    dg_standalone::core::report_suspicious_script(context);
   } else {
     for (const auto& url : result.urls) {
       dg_standalone::core::record_detected_url(url, context, false);
@@ -1135,7 +1134,7 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
     if (result.suspicious) {
       if (result.urls.empty()) {
         dg_standalone::core::request_script_unload(filename);
-        dg_standalone::core::samp_add_chat_message(std::string("Suspicious script detected: ") + filename + ".", 0xF1C40F);
+        dg_standalone::core::report_suspicious_script(filename);
       } else {
         for (const auto& url : result.urls) {
           dg_standalone::core::record_detected_url(url, filename, false);
@@ -1680,9 +1679,10 @@ bool try_hook_samp()
 void watcher_loop()
 {
   dg_standalone::core::init();
-  dg_standalone::core::samp_add_chat_message(dg_standalone::core::is_enabled()
-      ? "Protection is on and monitoring this session."
-      : "Protection is off in the current settings.", dg_standalone::core::is_enabled() ? 0x2ECC71 : 0xF1C40F);
+  const bool protection_enabled = dg_standalone::core::is_enabled();
+  dg_standalone::core::samp_add_chat_message(protection_enabled
+      ? "Protection is enabled and monitoring this session."
+      : "Protection is disabled in the current settings.", protection_enabled ? 0x2ECC71 : 0xF1C40F);
 
   // Attach runtime hooks before the startup scan.
   try_hook_native_net();
@@ -1695,7 +1695,7 @@ void watcher_loop()
   for (int i = 0; i < 400 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
     if (!g_deferred_builtin.load(std::memory_order_acquire) && detect_builtin_monetloader_guard()) {
       g_deferred_builtin.store(true, std::memory_order_release);
-      dg_standalone::core::log_info("Built-in MonetLoader guard detected; keeping Lua HTTP + native net hooks active");
+      dg_standalone::core::log_info("Detected MonetLoader's built-in guard; Lua HTTP and native network monitoring will remain active");
     }
     if (!g_luajit_hooked.load(std::memory_order_acquire)) try_hook_luajit();
     if (!g_deferred_builtin.load(std::memory_order_acquire) && !g_samp_hooked.load(std::memory_order_acquire)) try_hook_samp();
