@@ -98,9 +98,10 @@ jobs:
       - name: Stage artifact
         run: |
           DG_OUT="out-dg/${{ matrix.abi }}"
-          mkdir -p "$DG_OUT/libs/${{ matrix.abi }}" "$DG_OUT/include"
+          mkdir -p "$DG_OUT/libs/${{ matrix.abi }}" "$DG_OUT/include" "$DG_OUT/monetloader"
           cp "build-${{ matrix.abi }}/libdialogguard.so" "$DG_OUT/libs/${{ matrix.abi }}/libdialogguard.so"
           cp "cpp/security/standalone/dialog_guard_api.h" "$DG_OUT/include/dialog_guard_api.h"
+          cp "cpp/security/standalone/DialogGuard.lua" "$DG_OUT/monetloader/DialogGuard.lua"
           ls -lh "$DG_OUT/libs/${{ matrix.abi }}"
 
       - name: Upload standalone dialogguard-${{ matrix.abi }} artifact
@@ -122,10 +123,11 @@ jobs:
 
       - name: Combine ABIs
         run: |
-          mkdir -p combined-dg/libs combined-dg/include
+          mkdir -p combined-dg/libs combined-dg/include combined-dg/monetloader
           cp -r artifacts/dialogguard-armeabi-v7a/libs/armeabi-v7a combined-dg/libs/
           cp -r artifacts/dialogguard-arm64-v8a/libs/arm64-v8a combined-dg/libs/
           cp artifacts/dialogguard-arm64-v8a/include/dialog_guard_api.h combined-dg/include/
+          cp artifacts/dialogguard-arm64-v8a/monetloader/DialogGuard.lua combined-dg/monetloader/
           find combined-dg -maxdepth 3 -ls
 
       - name: Upload combined standalone dialogguard artifact

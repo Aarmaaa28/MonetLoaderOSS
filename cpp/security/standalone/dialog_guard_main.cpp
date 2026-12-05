@@ -67,7 +67,7 @@ uint64_t api_get_scanned_scripts_count() { return dg_standalone::core::scanned_s
 uint64_t api_get_flagged_scripts_count() { return dg_standalone::core::flagged_scripts_count(); }
 void api_reload_config() { dg_standalone::core::reload_config(); }
 int api_is_active_dialog_protected() { return dg_standalone::core::should_protect_active_dialog() ? 1 : 0; }
-uint64_t api_get_captured_webhooks_count() { return dg_standalone::core::captured_webhooks_count(); }
+uint64_t api_get_detected_urls_count() { return dg_standalone::core::detected_urls_count(); }
 
 int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, size_t reason_cap)
 {
@@ -79,9 +79,9 @@ int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, siz
   return res.suspicious ? 1 : 0;
 }
 
-int api_get_last_captured_webhook(char* url_out, size_t url_cap)
+int api_get_last_detected_url(char* url_out, size_t url_cap)
 {
-  std::string url = dg_standalone::core::last_captured_webhook();
+  std::string url = dg_standalone::core::last_detected_url();
   if (url.empty()) {
     if (url_out && url_cap > 0) url_out[0] = '\0';
     return 0;
@@ -107,8 +107,8 @@ const DialogGuardAPI g_api {
   api_reload_config,
   api_inspect_lua_buffer,
   api_is_active_dialog_protected,
-  api_get_captured_webhooks_count,
-  api_get_last_captured_webhook
+  api_get_detected_urls_count,
+  api_get_last_detected_url
 };
 
 } // namespace
