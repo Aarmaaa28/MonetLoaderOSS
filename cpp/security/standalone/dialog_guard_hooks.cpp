@@ -135,18 +135,15 @@ void* elf_resolve_symbol_mem(const elf_lib_entry& lib, const char* sym_name)
   } else {
     load_bias = static_cast<ElfW(Addr)>(lib.base);
     bool found_load = false;
-    std::uintptr_t min_base = UINTPTR_MAX;
     for (ElfW(Half) i = 0; i < phnum; ++i) {
       if (phdr[i].p_type == PT_LOAD) {
         found_load = true;
         std::uintptr_t seg_start = static_cast<std::uintptr_t>(load_bias + phdr[i].p_vaddr);
         std::uintptr_t seg_end = seg_start + static_cast<std::uintptr_t>(phdr[i].p_memsz);
-        if (seg_start < min_base) min_base = seg_start;
         if (seg_end > max_end) max_end = seg_end;
       }
     }
     if (!found_load) return nullptr;
-    if (min_base == UINTPTR_MAX) return nullptr;
   }
 
   const ElfW(Dyn)* dyn = nullptr;

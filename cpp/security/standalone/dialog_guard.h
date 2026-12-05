@@ -85,7 +85,6 @@ void reload_config();
 
 void log_info(const char* fmt, ...);
 void log_warn(const char* fmt, ...);
-void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 void queue_samp_message(std::uint32_t color_rgb, std::string_view msg);
 bool pop_samp_message(std::uint32_t& color_rgb_out, std::string& msg_out);
@@ -97,10 +96,7 @@ bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
 bool protect_dialog_apis();
-bool notify_in_chat();
 bool capture_webhooks();
-bool block_webhooks();
-bool protect_before_samp_hook();
 bool hook_luajit();
 bool hook_samp();
 bool hook_native_network();
@@ -115,17 +111,11 @@ void on_client_dialog_response(std::uint16_t dialog_id);
 bool should_protect_active_dialog();
 std::int16_t get_active_dialog_id();
 bool is_samp_tracker_active();
-bool is_dialog_window_hot();
 
-std::string compute_sha256_bytes(const void* data, std::size_t len);
-std::string compute_sha256_file(const std::filesystem::path& path);
 bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
-bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 bool is_url_trusted(std::string_view url);
 
-const char* endpoint_kind_name(endpoint_kind k);
-const char* endpoint_display_name(endpoint_kind k);
 std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);

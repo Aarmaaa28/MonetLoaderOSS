@@ -25,7 +25,6 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
-#include <jni.h>
 #endif
 
 namespace {
@@ -50,7 +49,6 @@ dg_standalone::guard_config g_config {};
 struct {
   bool active { false };
   bool server_originated { false };
-  bool clientside { false };
   std::int16_t active_dialog_id { -1 };
   std::uint16_t response_dialog_id { 0 };
   std::uint8_t style { 0 };
@@ -252,7 +250,6 @@ std::vector<std::string> default_keywords()
 void reset_default_config(dg_standalone::guard_config& cfg)
 {
   cfg = dg_standalone::guard_config {};
-  cfg.trusted_urls = { "https://auth.smpmobile.site/check" };
   cfg.sensitive_keywords = default_keywords();
 }
 
@@ -1218,6 +1215,92 @@ bool is_benign_watermark_url(std::string_view lower_url)
   return false;
 }
 
+void log_error(const char* fmt, ...)
+{
+  std::va_list args;
+  va_start(args, fmt);
+#ifdef __ANDROID__
+  write_log_line(ANDROID_LOG_ERROR, "error", fmt, args);
+#else
+  write_log_line(0, "error", fmt, args);
+#endif
+  va_end(args);
+}
+
+bool notify_in_chat()
+{
+  std::lock_guard<std::mutex> l(g_state_mutex);
+  return g_config.enabled && g_config.notify_in_chat;
+}
+
+bool block_webhooks()
+{
+  std::lock_guard<std::mutex> l(g_state_mutex);
+  return g_config.enabled && g_config.block_webhooks;
+}
+
+std::string compute_sha256_bytes(const void* data, std::size_t len)
+{
+  unsigned char d[SHA256_DIGEST_LENGTH] {};
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  if (data && len > 0) SHA256_Update(&ctx, data, len);
+  SHA256_Final(d, &ctx);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
+  return out;
+}
+
+std::string compute_sha256_file(const std::filesystem::path& path)
+{
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return {};
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  std::array<char, 8192> buf {};
+  while (ifs.good()) {
+    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    if (ifs.gcount() > 0) SHA256_Update(&ctx, buf.data(), static_cast<std::size_t>(ifs.gcount()));
+  }
+  unsigned char d[SHA256_DIGEST_LENGTH] {};
+  SHA256_Final(d, &ctx);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
+  return out;
+}
+
+const char* endpoint_kind_name(dg_standalone::endpoint_kind k)
+{
+  switch (k) {
+    case dg_standalone::endpoint_kind::generic_http: return "http_url";
+    case dg_standalone::endpoint_kind::discord_webhook: return "discord_webhook";
+    case dg_standalone::endpoint_kind::telegram_bot_api: return "telegram_bot_api";
+    case dg_standalone::endpoint_kind::slack_webhook: return "slack_webhook";
+    case dg_standalone::endpoint_kind::teams_webhook: return "teams_webhook";
+    case dg_standalone::endpoint_kind::relay_or_tunnel: return "relay_or_tunnel";
+    case dg_standalone::endpoint_kind::suspicious_ip_or_panel: return "suspicious_panel";
+  }
+  return "http_url";
+}
+
+const char* endpoint_display_name(dg_standalone::endpoint_kind k)
+{
+  switch (k) {
+    case dg_standalone::endpoint_kind::generic_http: return "HTTP request";
+    case dg_standalone::endpoint_kind::discord_webhook: return "Discord webhook";
+    case dg_standalone::endpoint_kind::telegram_bot_api: return "Telegram bot";
+    case dg_standalone::endpoint_kind::slack_webhook: return "Slack webhook";
+    case dg_standalone::endpoint_kind::teams_webhook: return "Teams webhook";
+    case dg_standalone::endpoint_kind::relay_or_tunnel: return "relay API";
+    case dg_standalone::endpoint_kind::suspicious_ip_or_panel: return "suspicious endpoint";
+  }
+  return "HTTP request";
+}
+
 } // namespace
 
 // ------ Core API Implementation ------
@@ -1256,18 +1339,6 @@ void dg_standalone::core::log_warn(const char* fmt, ...)
   write_log_line(ANDROID_LOG_WARN, "warn", fmt, args);
 #else
   write_log_line(0, "warn", fmt, args);
-#endif
-  va_end(args);
-}
-
-void dg_standalone::core::log_error(const char* fmt, ...)
-{
-  std::va_list args;
-  va_start(args, fmt);
-#ifdef __ANDROID__
-  write_log_line(ANDROID_LOG_ERROR, "error", fmt, args);
-#else
-  write_log_line(0, "error", fmt, args);
 #endif
   va_end(args);
 }
@@ -1402,10 +1473,7 @@ bool dg_standalone::core::is_enabled() { std::lock_guard<std::mutex> l(g_state_m
 dg_standalone::protection_mode dg_standalone::core::get_mode() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.mode; }
 dg_standalone::guard_action dg_standalone::core::get_action() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.action; }
 bool dg_standalone::core::protect_dialog_apis() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.protect_dialog_apis; }
-bool dg_standalone::core::notify_in_chat() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.notify_in_chat; }
 bool dg_standalone::core::capture_webhooks() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.capture_webhooks; }
-bool dg_standalone::core::block_webhooks() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.block_webhooks; }
-bool dg_standalone::core::protect_before_samp_hook() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.protect_before_samp_hook; }
 bool dg_standalone::core::hook_luajit() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_luajit; }
 bool dg_standalone::core::hook_samp() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_samp; }
 bool dg_standalone::core::hook_native_network() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.hook_native_network; }
@@ -1429,7 +1497,6 @@ void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uin
   }
   g_dialog.active = true;
   g_dialog.server_originated = true;
-  g_dialog.clientside = false;
   g_dialog.active_dialog_id = dialog_id;
   g_dialog.style = style;
   g_dialog.caption = std::move(caption);
@@ -1463,30 +1530,11 @@ void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
   }
 }
 
-bool dg_standalone::core::is_dialog_window_hot()
-{
-  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return false;
-  bool active_or_recent = false;
-  {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
-    if (g_dialog.active && g_dialog.server_originated) {
-      active_or_recent = true;
-    } else if (g_dialog.last_sensitive_at.time_since_epoch().count() != 0
-               && (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20)) {
-      active_or_recent = true;
-    }
-  }
-  if (!active_or_recent) return false;
-  return should_protect_active_dialog();
-}
-
 bool dg_standalone::core::should_protect_active_dialog()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
   if (!g_samp_tracker_active.load(std::memory_order_acquire)) return g_config.protect_before_samp_hook;
-  if (g_dialog.clientside && !g_dialog.server_originated) return false;
   if (!g_dialog.active && !g_dialog.server_originated) return false;
   if (!g_config.protected_dialog_ids.empty()) {
     std::int32_t did = g_dialog.active ? g_dialog.active_dialog_id : static_cast<std::int32_t>(g_dialog.response_dialog_id);
@@ -1527,39 +1575,30 @@ bool dg_standalone::core::should_protect_active_dialog()
   return false;
 }
 
-std::string dg_standalone::core::compute_sha256_bytes(const void* data, std::size_t len)
+namespace {
+bool is_dialog_window_hot()
 {
-  unsigned char d[SHA256_DIGEST_LENGTH] {};
-  SHA256_CTX ctx;
-  SHA256_Init(&ctx);
-  if (data && len > 0) SHA256_Update(&ctx, data, len);
-  SHA256_Final(d, &ctx);
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(64);
-  for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
-  return out;
+  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return false;
+  bool active_or_recent = false;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (!g_config.enabled || g_config.mode == dg_standalone::protection_mode::off) return false;
+    if (g_dialog.active && g_dialog.server_originated) {
+      active_or_recent = true;
+    } else if (g_dialog.last_sensitive_at.time_since_epoch().count() != 0
+               && (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20)) {
+      active_or_recent = true;
+    }
+  }
+  if (!active_or_recent) return false;
+  return dg_standalone::core::should_protect_active_dialog();
 }
 
-std::string dg_standalone::core::compute_sha256_file(const std::filesystem::path& path)
+bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex)
 {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs) return {};
-  SHA256_CTX ctx;
-  SHA256_Init(&ctx);
-  std::array<char, 8192> buf {};
-  while (ifs.good()) {
-    ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-    if (ifs.gcount() > 0) SHA256_Update(&ctx, buf.data(), static_cast<std::size_t>(ifs.gcount()));
-  }
-  unsigned char d[SHA256_DIGEST_LENGTH] {};
-  SHA256_Final(d, &ctx);
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(64);
-  for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
-  return out;
+  return dg_standalone::core::is_chunk_trusted(path.generic_string(), sha256_hex);
 }
+} // namespace
 
 bool dg_standalone::core::is_lib_path(std::string_view path)
 {
@@ -1581,11 +1620,6 @@ bool dg_standalone::core::is_chunk_trusted(std::string_view chunk_name, const st
     if (e == base || e == l || (!sha_tag.empty() && (e == sha_tag || e == sha256_hex))) return true;
   }
   return false;
-}
-
-bool dg_standalone::core::is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex)
-{
-  return is_chunk_trusted(path.generic_string(), sha256_hex);
 }
 
 bool dg_standalone::core::is_url_trusted(std::string_view url)
@@ -1611,34 +1645,6 @@ bool dg_standalone::core::is_url_trusted(std::string_view url)
     }
   }
   return false;
-}
-
-const char* dg_standalone::core::endpoint_kind_name(endpoint_kind k)
-{
-  switch (k) {
-    case endpoint_kind::generic_http: return "http_url";
-    case endpoint_kind::discord_webhook: return "discord_webhook";
-    case endpoint_kind::telegram_bot_api: return "telegram_bot_api";
-    case endpoint_kind::slack_webhook: return "slack_webhook";
-    case endpoint_kind::teams_webhook: return "teams_webhook";
-    case endpoint_kind::relay_or_tunnel: return "relay_or_tunnel";
-    case endpoint_kind::suspicious_ip_or_panel: return "suspicious_panel";
-  }
-  return "http_url";
-}
-
-const char* dg_standalone::core::endpoint_display_name(endpoint_kind k)
-{
-  switch (k) {
-    case endpoint_kind::generic_http: return "HTTP request";
-    case endpoint_kind::discord_webhook: return "Discord webhook";
-    case endpoint_kind::telegram_bot_api: return "Telegram bot";
-    case endpoint_kind::slack_webhook: return "Slack webhook";
-    case endpoint_kind::teams_webhook: return "Teams webhook";
-    case endpoint_kind::relay_or_tunnel: return "relay API";
-    case endpoint_kind::suspicious_ip_or_panel: return "suspicious endpoint";
-  }
-  return "HTTP request";
 }
 
 std::string dg_standalone::core::short_source_name(std::string_view src)
