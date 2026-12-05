@@ -2677,6 +2677,17 @@ bool try_hook_luajit()
 
 // ------ Native TLS & Socket Interception ------
 
+bool active_monetloader_script(lua_State*& out_L, std::string& out_ctx, bool& out_tainted)
+{
+  lua_State* L = tl_active_lua_state;
+  if (!L) return false;
+  out_L = L;
+  out_ctx = get_state_label(L);
+  if (dg_standalone::core::is_chunk_trusted(out_ctx, "")) return false;
+  out_tainted = is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L);
+  return true;
+}
+
 template <std::size_t Slot>
 struct ssl_slots {
   static inline monethook::hook<int(void*, const void*, int)> o_write {};
@@ -2686,26 +2697,29 @@ struct ssl_slots {
 
   static int h_write(void* ssl, const void* buf, int num)
   {
-    lua_State* L = tl_active_lua_state;
-    bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-    std::string ctx = L ? get_state_label(L) : std::string("SSL_write");
-    if (num > 0 && inspect_conn_http_buffer(reinterpret_cast<std::uintptr_t>(ssl), buf, static_cast<std::size_t>(num), true, "runtime_tls", ctx, tainted)) {
-      if (L) { try_unload_script(L); flush_pending_samp_messages(L); }
-      errno = EACCES;
-      return -1;
+    lua_State* L = nullptr;
+    std::string ctx;
+    bool tainted = false;
+    if (num > 0 && active_monetloader_script(L, ctx, tainted)) {
+      if (inspect_conn_http_buffer(reinterpret_cast<std::uintptr_t>(ssl), buf, static_cast<std::size_t>(num), true, "runtime_tls", ctx, tainted)) {
+        try_unload_script(L);
+        flush_pending_samp_messages(L);
+        errno = EACCES;
+        return -1;
+      }
     }
     return o_write(ssl, buf, num);
   }
   static long h_ctrl(void* ssl, int cmd, long larg, void* parg)
   {
-    if (cmd == 55 && larg == 0 && parg != nullptr) {
+    if (tl_active_lua_state && cmd == 55 && larg == 0 && parg != nullptr) {
       set_conn_host(reinterpret_cast<std::uintptr_t>(ssl), static_cast<const char*>(parg));
     }
     return o_ctrl(ssl, cmd, larg, parg);
   }
   static int h_sni(void* ssl, const char* host)
   {
-    if (host) set_conn_host(reinterpret_cast<std::uintptr_t>(ssl), host);
+    if (tl_active_lua_state && host) set_conn_host(reinterpret_cast<std::uintptr_t>(ssl), host);
     return o_sni(ssl, host);
   }
   static void h_free(void* ssl)
@@ -2720,14 +2734,17 @@ std::atomic<std::size_t> g_ssl_w_idx { 0 }, g_ssl_c_idx { 0 }, g_ssl_s_idx { 0 }
 monethook::hook<ssize_t(int, const void*, size_t, int)> o_send;
 ssize_t h_send(int fd, const void* buf, size_t len, int flags)
 {
-  std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
-  lua_State* L = tl_active_lua_state;
-  bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-  std::string ctx = L ? get_state_label(L) : std::string("send");
-  if (inspect_conn_http_buffer(key, buf, len, false, "runtime_http", ctx, tainted)) {
-    if (L) { try_unload_script(L); flush_pending_samp_messages(L); }
-    errno = EACCES;
-    return -1;
+  lua_State* L = nullptr;
+  std::string ctx;
+  bool tainted = false;
+  if (active_monetloader_script(L, ctx, tainted)) {
+    std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
+    if (inspect_conn_http_buffer(key, buf, len, false, "runtime_http", ctx, tainted)) {
+      try_unload_script(L);
+      flush_pending_samp_messages(L);
+      errno = EACCES;
+      return -1;
+    }
   }
   return o_send(fd, buf, len, flags);
 }
@@ -2735,14 +2752,17 @@ ssize_t h_send(int fd, const void* buf, size_t len, int flags)
 monethook::hook<ssize_t(int, const void*, size_t, int, const struct sockaddr*, socklen_t)> o_sendto;
 ssize_t h_sendto(int fd, const void* buf, size_t len, int flags, const struct sockaddr* dest, socklen_t alen)
 {
-  std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
-  lua_State* L = tl_active_lua_state;
-  bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-  std::string ctx = L ? get_state_label(L) : std::string("sendto");
-  if (inspect_conn_http_buffer(key, buf, len, false, "runtime_http", ctx, tainted)) {
-    if (L) { try_unload_script(L); flush_pending_samp_messages(L); }
-    errno = EACCES;
-    return -1;
+  lua_State* L = nullptr;
+  std::string ctx;
+  bool tainted = false;
+  if (active_monetloader_script(L, ctx, tainted)) {
+    std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
+    if (inspect_conn_http_buffer(key, buf, len, false, "runtime_http", ctx, tainted)) {
+      try_unload_script(L);
+      flush_pending_samp_messages(L);
+      errno = EACCES;
+      return -1;
+    }
   }
   return o_sendto(fd, buf, len, flags, dest, alen);
 }
@@ -2750,7 +2770,10 @@ ssize_t h_sendto(int fd, const void* buf, size_t len, int flags, const struct so
 monethook::hook<ssize_t(int, const struct msghdr*, int)> o_sendmsg;
 ssize_t h_sendmsg(int fd, const struct msghdr* msg, int flags)
 {
-  if (msg && msg->msg_iov && msg->msg_iovlen > 0) {
+  lua_State* L = nullptr;
+  std::string ctx;
+  bool tainted = false;
+  if (msg && msg->msg_iov && msg->msg_iovlen > 0 && active_monetloader_script(L, ctx, tainted)) {
     std::string flat;
     for (std::size_t i = 0; i < static_cast<std::size_t>(msg->msg_iovlen) && flat.size() < 16384; ++i) {
       const auto& iov = msg->msg_iov[i];
@@ -2761,11 +2784,9 @@ ssize_t h_sendmsg(int fd, const struct msghdr* msg, int flags)
     }
     if (!flat.empty()) {
       std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
-      lua_State* L = tl_active_lua_state;
-      bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-      std::string ctx = L ? get_state_label(L) : std::string("sendmsg");
       if (inspect_conn_http_buffer(key, flat.data(), flat.size(), false, "runtime_http", ctx, tainted)) {
-        if (L) { try_unload_script(L); flush_pending_samp_messages(L); }
+        try_unload_script(L);
+        flush_pending_samp_messages(L);
         errno = EACCES;
         return -1;
       }
@@ -2781,6 +2802,10 @@ struct curl_req_state {
   std::string headers {};
   std::size_t post_size { 0 };
   bool has_post_size { false };
+  bool from_lua { false };
+  lua_State* lua_state { nullptr };
+  std::string lua_label {};
+  bool lua_tainted { false };
 };
 struct curl_slist_compat {
   char* data;
@@ -2797,7 +2822,15 @@ bool inspect_curl_handle(void* curl)
     std::lock_guard<std::mutex> lock(g_curl_mutex);
     if (auto it = g_curl_reqs.find(curl); it != g_curl_reqs.end()) req = it->second;
   }
+  lua_State* L = tl_active_lua_state ? tl_active_lua_state : req.lua_state;
+  if (!tl_active_lua_state && !req.from_lua) return false;
   if (req.url.empty() && req.post.empty() && req.headers.empty()) return false;
+  std::string ctx = tl_active_lua_state
+      ? get_state_label(tl_active_lua_state)
+      : (!req.lua_label.empty() ? req.lua_label : std::string("libcurl"));
+  if (dg_standalone::core::is_chunk_trusted(ctx, "")) return false;
+  bool tainted = req.lua_tainted || (L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L)));
+
   std::string combined;
   combined.reserve(req.headers.size() + req.post.size() + 2);
   if (!req.headers.empty()) combined += req.headers;
@@ -2807,9 +2840,6 @@ bool inspect_curl_handle(void* curl)
   }
   std::string method = !req.method.empty() ? req.method : (req.post.empty() ? "GET" : "POST");
   bool is_tls = (req.url.size() >= 8 && (req.url[4] == 's' || req.url[4] == 'S') && has_http_scheme_ci(req.url));
-  lua_State* L = tl_active_lua_state;
-  bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-  std::string ctx = L ? get_state_label(L) : std::string("libcurl");
   auto eps = dg_standalone::core::analyze_http_request(req.url, method, combined, tainted, is_tls, "runtime_curl");
   bool block = false;
   for (const auto& ep : eps) {
@@ -2843,6 +2873,12 @@ int h_curl_setopt(void* curl, int option, std::uintptr_t a1, std::uintptr_t a2)
     std::lock_guard<std::mutex> lock(g_curl_mutex);
     if (g_curl_reqs.size() > 1024) g_curl_reqs.clear();
     auto& req = g_curl_reqs[curl];
+    if (lua_State* L = tl_active_lua_state) {
+      req.from_lua = true;
+      req.lua_state = L;
+      if (req.lua_label.empty()) req.lua_label = get_state_label(L);
+      if (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L)) req.lua_tainted = true;
+    }
 
     if (option == kCurlOptUrl && a1 != 0) {
       const char* url = reinterpret_cast<const char*>(a1);
@@ -2955,25 +2991,27 @@ int h_getaddrinfo(const char* node, const char* service, const struct addrinfo* 
 {
   int rc = o_getaddrinfo(node, service, hints, res);
   if (rc == 0 && node && *node && res && *res) {
-    std::string host(node, strnlen(node, 512));
-    {
-      std::lock_guard<std::mutex> lock(g_dns_mutex);
-      if (g_dns_ip_to_host.size() > 512) g_dns_ip_to_host.clear();
-      int cnt = 0;
-      for (const struct addrinfo* ai = *res; ai && cnt < 16; ai = ai->ai_next, ++cnt) {
-        std::string ip = format_sockaddr_ip(ai->ai_addr);
-        if (!ip.empty() && ip != host) {
-          g_dns_ip_to_host[ip] = host;
+    lua_State* L = nullptr;
+    std::string ctx;
+    bool tainted = false;
+    if (active_monetloader_script(L, ctx, tainted)) {
+      std::string host(node, strnlen(node, 512));
+      {
+        std::lock_guard<std::mutex> lock(g_dns_mutex);
+        if (g_dns_ip_to_host.size() > 512) g_dns_ip_to_host.clear();
+        int cnt = 0;
+        for (const struct addrinfo* ai = *res; ai && cnt < 16; ai = ai->ai_next, ++cnt) {
+          std::string ip = format_sockaddr_ip(ai->ai_addr);
+          if (!ip.empty() && ip != host) {
+            g_dns_ip_to_host[ip] = host;
+          }
         }
       }
-    }
-    lua_State* L = tl_active_lua_state;
-    bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
-    std::string low_host = to_lower(host);
-    if (is_high_risk_dns_host(low_host) || (tainted && !dg_standalone::core::is_url_trusted("https://" + low_host))) {
-      std::string ctx = L ? get_state_label(L) : std::string("native");
-      dg_standalone::core::log_warn("[DNS] context=%s host=%s%s",
-          ctx.c_str(), host.c_str(), service ? (std::string(" port=") + service).c_str() : "");
+      std::string low_host = to_lower(host);
+      if (is_high_risk_dns_host(low_host) || (tainted && !dg_standalone::core::is_url_trusted("https://" + low_host))) {
+        dg_standalone::core::log_warn("[DNS] context=%s host=%s%s",
+            ctx.c_str(), host.c_str(), service ? (std::string(" port=") + service).c_str() : "");
+      }
     }
   }
   return rc;
@@ -2982,7 +3020,7 @@ int h_getaddrinfo(const char* node, const char* service, const struct addrinfo* 
 monethook::hook<int(int, const struct sockaddr*, socklen_t)> o_connect;
 int h_connect(int fd, const struct sockaddr* addr, socklen_t addrlen)
 {
-  if (fd >= 0 && addr) {
+  if (fd >= 0 && addr && tl_active_lua_state) {
     std::uint16_t port = 0;
     std::string ip = format_sockaddr_ip(addr, &port);
     if (!ip.empty()) {
@@ -3044,8 +3082,10 @@ void try_hook_native_net()
   for (const auto& entry : collect_loaded_elf_libs()) {
     std::string l = to_lower(entry.path);
     if (l.find("dialogguard") != std::string::npos) continue;
-    if (l.find("ssl") == std::string::npos && l.find("conscrypt") == std::string::npos
-        && l.find("curl") == std::string::npos && l.find("monetloader") == std::string::npos) continue;
+    if (l.find("/apex/") != std::string::npos || l.find("/system/") != std::string::npos
+        || l.find("/vendor/") != std::string::npos || l.find("conscrypt") != std::string::npos) continue;
+    if (l.find("ssl") == std::string::npos && l.find("curl") == std::string::npos
+        && l.find("monetloader") == std::string::npos) continue;
     lib_sym_lookup sym(entry);
 
     auto hook_slot = [](void* s, auto& counter, auto apply_fn) {

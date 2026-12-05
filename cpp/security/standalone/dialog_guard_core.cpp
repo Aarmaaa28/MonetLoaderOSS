@@ -252,6 +252,7 @@ std::vector<std::string> default_keywords()
 void reset_default_config(dg_standalone::guard_config& cfg)
 {
   cfg = dg_standalone::guard_config {};
+  cfg.trusted_urls = { "https://auth.smpmobile.site/check" };
   cfg.sensitive_keywords = default_keywords();
 }
 
@@ -347,12 +348,17 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
     read_bool(legacy, dst);
     read_bool(primary, dst);
   };
+  auto trim_copy = [](std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+    return std::string(sv);
+  };
   auto read_str_array = [&](const char* key, std::vector<std::string>& dst) {
     if (doc.HasMember(key) && doc[key].IsArray()) {
       dst.clear();
       for (const auto& e : doc[key].GetArray()) {
         if (e.IsString()) {
-          std::string v = to_lower(e.GetString());
+          std::string v = to_lower(trim_copy(e.GetString()));
           if (!v.empty()) dst.push_back(std::move(v));
         }
       }
@@ -1459,11 +1465,20 @@ void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
 
 bool dg_standalone::core::is_dialog_window_hot()
 {
-  if (should_protect_active_dialog()) return true;
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
-  if (g_dialog.last_sensitive_at.time_since_epoch().count() == 0) return false;
-  return (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20);
+  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return false;
+  bool active_or_recent = false;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
+    if (g_dialog.active && g_dialog.server_originated) {
+      active_or_recent = true;
+    } else if (g_dialog.last_sensitive_at.time_since_epoch().count() != 0
+               && (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20)) {
+      active_or_recent = true;
+    }
+  }
+  if (!active_or_recent) return false;
+  return should_protect_active_dialog();
 }
 
 bool dg_standalone::core::should_protect_active_dialog()
@@ -1579,15 +1594,19 @@ bool dg_standalone::core::is_url_trusted(std::string_view url)
   std::string l = to_lower(url);
   std::string_view host = extract_url_host(l);
   std::lock_guard<std::mutex> lock(g_state_mutex);
-  for (const auto& e : g_config.trusted_urls) {
+  for (const auto& raw_e : g_config.trusted_urls) {
+    std::string_view e(raw_e);
+    while (!e.empty() && std::isspace(static_cast<unsigned char>(e.front()))) e.remove_prefix(1);
+    while (!e.empty() && std::isspace(static_cast<unsigned char>(e.back()))) e.remove_suffix(1);
     if (e.empty()) continue;
-    if (e.find("://") != std::string::npos) {
-      if (l.rfind(e, 0) == 0) return true;
-    } else if (e.find('/') != std::string::npos) {
+    std::string e_low = to_lower(e);
+    if (e_low.find("://") != std::string::npos) {
+      if (l.rfind(e_low, 0) == 0) return true;
+    } else if (e_low.find('/') != std::string::npos) {
       std::size_t pos = l.find("://");
       std::string_view no_scheme = (pos != std::string::npos) ? std::string_view(l).substr(pos + 3) : std::string_view(l);
-      if (no_scheme.rfind(e, 0) == 0) return true;
-    } else if (!host.empty() && host_matches(host, e)) {
+      if (no_scheme.rfind(e_low, 0) == 0) return true;
+    } else if (!host.empty() && host_matches(host, e_low)) {
       return true;
     }
   }
