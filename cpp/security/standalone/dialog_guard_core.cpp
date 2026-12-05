@@ -331,14 +331,6 @@ void discover_storage_paths()
   }
 }
 
-void format_now(char (&ts)[32])
-{
-  std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-  std::tm tm_now {};
-  localtime_r(&tt, &tm_now);
-  std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
-}
-
 void write_log_line(int prio, const char* level, const char* fmt, std::va_list args)
 {
   char buf[1024];
@@ -353,8 +345,11 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 
   std::lock_guard<std::mutex> lock(g_log_mutex);
   if (g_log_file.is_open()) {
+    std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm tm_now {};
+    localtime_r(&tt, &tm_now);
     char ts[32];
-    format_now(ts);
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
     g_log_file << "[" << ts << "] (" << level << ") " << buf << '\n';
     g_log_file.flush();
   }
@@ -1022,23 +1017,18 @@ bool dg_standalone::core::should_protect_active_dialog()
   return false;
 }
 
-static std::string sha256_final_hex(SHA256_CTX& ctx)
+std::string dg_standalone::core::compute_sha256_bytes(const void* data, std::size_t len)
 {
   unsigned char d[SHA256_DIGEST_LENGTH] {};
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  if (data && len > 0) SHA256_Update(&ctx, data, len);
   SHA256_Final(d, &ctx);
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
   out.reserve(64);
   for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
   return out;
-}
-
-std::string dg_standalone::core::compute_sha256_bytes(const void* data, std::size_t len)
-{
-  SHA256_CTX ctx;
-  SHA256_Init(&ctx);
-  if (data && len > 0) SHA256_Update(&ctx, data, len);
-  return sha256_final_hex(ctx);
 }
 
 std::string dg_standalone::core::compute_sha256_file(const std::filesystem::path& path)
@@ -1052,7 +1042,13 @@ std::string dg_standalone::core::compute_sha256_file(const std::filesystem::path
     ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     if (ifs.gcount() > 0) SHA256_Update(&ctx, buf.data(), static_cast<std::size_t>(ifs.gcount()));
   }
-  return sha256_final_hex(ctx);
+  unsigned char d[SHA256_DIGEST_LENGTH] {};
+  SHA256_Final(d, &ctx);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (unsigned char b : d) { out.push_back(kHex[(b >> 4) & 0xf]); out.push_back(kHex[b & 0xf]); }
+  return out;
 }
 
 bool dg_standalone::core::is_lib_path(std::string_view path)
@@ -1117,7 +1113,6 @@ bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
 std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view text, std::string_view layer)
 {
   std::vector<extracted_endpoint> eps;
-  if (text.size() < 8) return eps;
   std::unordered_set<std::string> seen;
   std::string lower = to_lower(text);
 
@@ -1264,13 +1259,9 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
     combined_text.assign(data, scan_len);
   }
 
-  std::size_t pre_deobf = layers.size();
   deobfuscate_layers(combined_text, layers, seen_layers);
-  for (std::size_t i = pre_deobf; i < layers.size(); ++i) {
-    if (layers[i].size() < 65536 && combined_text.size() < kMaxStaticScanBytes * 2) {
-      combined_text.push_back('\n');
-      combined_text += layers[i];
-    }
+  for (const auto& s : layers) {
+    if (s.size() < 4096) { combined_text.push_back('\n'); combined_text += s; }
   }
 
   std::string low = to_lower(combined_text);
@@ -1296,11 +1287,14 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   });
 
   std::unordered_set<std::string> seen_urls;
-  const char* layer_tag = res.is_bytecode ? "bytecode" : (layers.empty() ? "plaintext" : "deobfuscated");
-  for (auto& ep : extract_endpoints(combined_text, layer_tag)) {
-    if (is_benign_watermark_url(to_lower(ep.url))) continue;
-    if (seen_urls.insert(ep.url).second) res.endpoints.push_back(std::move(ep));
-  }
+  auto collect = [&](std::string_view txt, std::string_view layer_tag) {
+    for (auto& ep : extract_endpoints(txt, layer_tag)) {
+      if (is_benign_watermark_url(to_lower(ep.url))) continue;
+      if (seen_urls.insert(ep.url).second) res.endpoints.push_back(std::move(ep));
+    }
+  };
+  collect(res.is_bytecode ? combined_text : std::string_view(data, scan_len), res.is_bytecode ? "bytecode" : "plaintext");
+  for (const auto& l : layers) collect(l, "deobfuscated");
 
   bool has_high_risk_ep = false;
   for (const auto& ep : res.endpoints) {
@@ -1437,8 +1431,11 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
   {
     std::lock_guard<std::mutex> lock(g_log_mutex);
     if (g_webhooks_log_file.is_open()) {
+      std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+      std::tm tm_now {};
+      localtime_r(&tt, &tm_now);
       char ts[32];
-      format_now(ts);
+      std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
       g_webhooks_log_file << "[" << ts << "] " << action_str << " kind=" << kind_str
                           << " layer=" << ep.layer << " context=" << ctx << " url=" << ep.url;
       if (!ep.detail.empty()) g_webhooks_log_file << " detail=" << ep.detail;
