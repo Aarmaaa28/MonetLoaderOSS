@@ -1,5 +1,5 @@
-#include "dialog_guard_api.h"
-#include "dialog_guard.h"
+#include "DialogGuardAPI.h"
+#include "DialogGuard.h"
 
 #include "aml_stuff.h"
 
@@ -16,7 +16,7 @@
 namespace {
 
 std::atomic<bool> g_started { false };
-aml::ModInfo g_mod_info("net.monetloader.dialogguard", "DialogGuard", 2, 0, 0, "MonetLoaderOSS");
+aml::ModInfo g_mod_info("net.monetloader.dialogguard", "DialogGuard", 1, 0, 0, "MonetLoaderOSS");
 aml::IAML* g_aml = nullptr;
 
 void toast_via_aml(bool long_duration, const char* msg)

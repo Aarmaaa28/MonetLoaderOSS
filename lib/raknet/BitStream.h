@@ -30,8 +30,6 @@
 /// Required for SA-MP
 #define SAMP_BITSTREAM_NATIVE_END
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunsequenced"
 /// The namespace RakNet is not consistently used.  It's only purpose is to avoid compiler errors for classes whose names are very common.
 /// For the most part I've tried to avoid this simply by using names very likely to be unique for my classes.
 namespace RakNet
@@ -839,10 +837,8 @@ namespace RakNet
 		if ( readOffset + 1 > numberOfBitsUsed )
 			return false;
 
-		if ( data[ readOffset >> 3 ] & ( 0x80 >> ( readOffset++ % 8 ) ) )   // Is it faster to just write it out here?
-			var = true;
-		else
-			var = false;
+		const int bitOffset = readOffset++;
+		var = ( data[ bitOffset >> 3 ] & ( 0x80 >> ( bitOffset % 8 ) ) ) != 0;
 
 		return true;
 	}
@@ -1218,7 +1214,6 @@ namespace RakNet
 		return true;
 	}
 }
-#pragma clang diagnostic pop
 
 #ifdef _MSC_VER
 #pragma warning( pop )

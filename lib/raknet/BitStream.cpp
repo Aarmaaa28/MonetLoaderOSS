@@ -47,9 +47,6 @@ using namespace RakNet;
 #pragma warning(disable: 6308)
 #endif
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunsequenced"
-
 BitStream::BitStream()
 {
 	numberOfBitsUsed = 0;
@@ -247,7 +244,8 @@ void BitStream::Write( BitStream *bitStream, int numberOfBits )
 		if ( numberOfBitsMod8 == 0 )
 		{
 			// New byte
-			if (bitStream->data[ bitStream->readOffset >> 3 ] & ( 0x80 >> ( bitStream->readOffset++ % 8 ) ) )
+			const int sourceBitOffset = bitStream->readOffset++;
+			if (bitStream->data[ sourceBitOffset >> 3 ] & ( 0x80 >> ( sourceBitOffset % 8 ) ) )
 			{
 				// Write 1
 				data[ numberOfBitsUsed >> 3 ] = 0x80;
@@ -261,7 +259,8 @@ void BitStream::Write( BitStream *bitStream, int numberOfBits )
 		else
 		{
 			// Existing byte
-			if (bitStream->data[ bitStream->readOffset >> 3 ] & ( 0x80 >> ( bitStream->readOffset++ % 8 ) ) )
+			const int sourceBitOffset = bitStream->readOffset++;
+			if (bitStream->data[ sourceBitOffset >> 3 ] & ( 0x80 >> ( sourceBitOffset % 8 ) ) )
 				data[ numberOfBitsUsed >> 3 ] |= 0x80 >> ( numberOfBitsMod8 ); // Set the bit to 1
 			// else 0, do nothing
 		}
@@ -336,7 +335,8 @@ void BitStream::Write1( void )
 // Returns true if the next data read is a 1, false if it is a 0
 bool BitStream::ReadBit( void )
 {
-	return ( bool ) ( data[ readOffset >> 3 ] & ( 0x80 >> ( readOffset++ & 7 ) ) );
+	const int bitOffset = readOffset++;
+	return ( data[ bitOffset >> 3 ] & ( 0x80 >> ( bitOffset & 7 ) ) ) != 0;
 }
 
 // Align the bitstream to the byte boundary and then write the specified number of bits.
@@ -832,5 +832,3 @@ bool BitStream::DoEndianSwap(void) const
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
-
-#pragma clang diagnostic pop

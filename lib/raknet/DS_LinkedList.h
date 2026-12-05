@@ -954,34 +954,28 @@ namespace RakNetDataStructures
 		void CircularLinkedList<CircularLinkedListType>::Clear( void )
 	{
 		if ( this->list_size == 0 )
-			return ;
+			return;
+
+		if ( this->list_size == 1 )
+		{
+			delete this->root;
+		}
 		else
-			if ( this->list_size == 1 )  // {delete root->item; delete root;}
+		{
+			node* current = this->root;
+			do
 			{
-				delete this->root;
+				node* temp = current;
+				current = current->next;
+				// delete temp->item;
+				delete temp;
 			}
+			while ( current != this->root );
+		}
 
-			else
-			{
-				node* current;
-				node* temp;
-
-				current = this->root;
-
-				do
-				{
-					temp = current;
-					current = current->next;
-					// delete temp->item;
-					delete temp;
-				}
-
-				while ( current != this->root );
-			}
-
-			this->list_size = 0;
-			this->root = 0;
-			this->position = 0;
+		this->list_size = 0;
+		this->root = 0;
+		this->position = 0;
 	}
 
 	template <class CircularLinkedListType>

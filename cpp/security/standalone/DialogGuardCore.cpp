@@ -1,4 +1,4 @@
-#include "dialog_guard.h"
+#include "DialogGuard.h"
 
 #include "rapidjson/document.h"
 #include "rapidjson/error/en.h"
@@ -342,10 +342,21 @@ void discover_storage_paths()
     std::filesystem::path base = !loader_subdir.empty() ? (chosen_root / loader_subdir) : (chosen_root / "dialog_guard");
     g_config_path = !loader_subdir.empty() ? (base / "security" / "DialogGuard.json")
         : (!g_aml_config_path.empty() ? (std::filesystem::path(g_aml_config_path) / "DialogGuard.json") : (base / "DialogGuard.json"));
-    g_log_path = !loader_subdir.empty() ? (base / "logs" / "DialogGuard.logs") : (base / "DialogGuard.logs");
+    g_log_path = !loader_subdir.empty() ? (base / "logs" / "DialogGuard.log") : (base / "DialogGuard.log");
   } else if (!g_aml_config_path.empty()) {
     g_config_path = std::filesystem::path(g_aml_config_path) / "DialogGuard.json";
-    g_log_path = std::filesystem::path(g_aml_config_path) / "DialogGuard.logs";
+    g_log_path = std::filesystem::path(g_aml_config_path) / "DialogGuard.log";
+  }
+
+  if (!g_log_path.empty()) {
+    const std::filesystem::path legacy_log_path = g_log_path.parent_path() / "DialogGuard.logs";
+    if (!std::filesystem::exists(g_log_path, ec) && std::filesystem::exists(legacy_log_path, ec)) {
+      std::filesystem::rename(legacy_log_path, g_log_path, ec);
+      if (ec) {
+        ec.clear();
+        std::filesystem::copy_file(legacy_log_path, g_log_path, std::filesystem::copy_options::skip_existing, ec);
+      }
+    }
   }
 
   if (!g_config_path.empty()) {

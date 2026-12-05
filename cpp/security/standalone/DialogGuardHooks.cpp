@@ -1,4 +1,4 @@
-#include "dialog_guard.h"
+#include "DialogGuard.h"
 
 #include "hook/monethook.h"
 #include "lua.h"
@@ -157,9 +157,36 @@ std::string get_state_label(lua_State* L)
   return it != g_state_labels.end() ? it->second : std::string("lua_state");
 }
 
+std::string get_monetloader_script_path(lua_State* L)
+{
+  if (!L || !g_lua.gettop || !g_lua.settop || !g_lua.getfield || !g_lua.type || !g_lua.tolstring) return {};
+  const int saved_top = g_lua.gettop(L);
+  if (g_lua.checkstack && !g_lua.checkstack(L, 3)) return {};
+
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "script");
+  const int script_type = g_lua.type(L, -1);
+  if (script_type != LUA_TTABLE && script_type != LUA_TUSERDATA) {
+    g_lua.settop(L, saved_top);
+    return {};
+  }
+  g_lua.getfield(L, -1, "this");
+  const int info_type = g_lua.type(L, -1);
+  if (info_type != LUA_TTABLE && info_type != LUA_TUSERDATA) {
+    g_lua.settop(L, saved_top);
+    return {};
+  }
+  g_lua.getfield(L, -1, "path");
+  size_t path_len = 0;
+  const char* path_data = g_lua.tolstring(L, -1, &path_len);
+  std::string path = path_data ? std::string(path_data, path_len) : std::string {};
+  g_lua.settop(L, saved_top);
+  return path;
+}
+
 bool is_dialogguard_companion_state(lua_State* L)
 {
-  std::string path = get_state_label(L);
+  std::string path = get_monetloader_script_path(L);
+  if (path.empty()) path = get_state_label(L);
   while (!path.empty() && (path.front() == '@' || path.front() == '=')) path.erase(path.begin());
   std::replace(path.begin(), path.end(), '\\', '/');
   const std::string normalized = to_lower(path);
@@ -207,6 +234,9 @@ std::string active_lua_source(lua_State* L)
 
 std::string lua_context_label(lua_State* L)
 {
+  // Lua debug sources can name a wrapper module; MonetLoader identifies the owning script.
+  std::string path = get_monetloader_script_path(L);
+  if (!path.empty()) return path;
   std::string source = active_lua_source(L);
   return source.empty() ? get_state_label(L) : source;
 }

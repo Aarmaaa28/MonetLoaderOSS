@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -16,26 +17,18 @@ struct ModVersion {
 
 class ModInfo {
   public:
-  ModInfo(const char* szGUID, const char* szName, int major, int minor, int patch, const char* szAuthor)
+  ModInfo(const char* guid, const char* name, int major, int minor, int patch, const char* author)
   {
-    /* No buffer overflow! */
-    std::strncpy(this->szGUID, szGUID, sizeof(ModInfo::szGUID));
-    this->szGUID[sizeof(ModInfo::szGUID) - 1] = '\0';
-    std::strncpy(this->szName, szName, sizeof(ModInfo::szName));
-    this->szName[sizeof(ModInfo::szName) - 1] = '\0';
-    std::strncpy(this->szVersion, szVersion, sizeof(ModInfo::szVersion));
-    this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
-    std::strncpy(this->szAuthor, szAuthor, sizeof(ModInfo::szAuthor));
-    this->szAuthor[sizeof(ModInfo::szAuthor) - 1] = '\0';
+    std::snprintf(this->szGUID, sizeof(this->szGUID), "%s", guid ? guid : "");
+    std::snprintf(this->szName, sizeof(this->szName), "%s", name ? name : "");
+    std::snprintf(this->szVersion, sizeof(this->szVersion), "%s", PROJECT_VERSION);
+    std::snprintf(this->szAuthor, sizeof(this->szAuthor), "%s", author ? author : "");
 
-    /* GUID should be lowcase */
-    for (int i = 0; this->szGUID[i] != '\0'; ++i) {
-      this->szGUID[i] = std::tolower((int)(this->szGUID[i]));
+    /* GUID should be lowercase. */
+    for (std::size_t i = 0; this->szGUID[i] != '\0'; ++i) {
+      this->szGUID[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(this->szGUID[i])));
     }
 
-    std::strncpy(this->szVersion, PROJECT_VERSION, sizeof(ModInfo::szVersion));
-    this->szVersion[sizeof(ModInfo::szVersion) - 1] = '\0';
-  
     version.major = major;
     version.minor = minor;
     version.revision = patch;

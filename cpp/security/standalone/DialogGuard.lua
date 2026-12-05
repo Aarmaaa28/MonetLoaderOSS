@@ -1,5 +1,7 @@
 script_name('DialogGuard')
 script_author('MonetLoader')
+script_version('1.0.0')
+script_version_number(1)
 script_description('DialogGuard settings and detected-script unload control.')
 
 local imgui = require 'mimgui'
@@ -79,20 +81,17 @@ function main()
     windowOpen[0] = not windowOpen[0]
   end)
 
-  local scriptRoot = normalizePath(getWorkingDirectory())
   while true do
     wait(200)
     local target = api.take_unload_request()
     while target do
       local path = normalizePath(target)
-      if scriptRoot ~= '' and path:sub(1, #scriptRoot + 1) == scriptRoot .. '/' then
-        for _, loaded in ipairs(script.list()) do
-          if loaded ~= script.this and normalizePath(loaded.path) == path and not loaded.dead then
-            local name = loaded.name
-            loaded:unload()
-            sampAddChatMessage('[DialogGuard] Requested unload of ' .. name .. ' after a security detection.', 0xFF6B6B)
-            break
-          end
+      for _, loaded in ipairs(script.list()) do
+        if loaded ~= script.this and not loaded.dead and normalizePath(loaded.path) == path then
+          local name = loaded.name
+          loaded:unload()
+          sampAddChatMessage('[DialogGuard] Queued unload of ' .. name .. ' after a security detection.', 0xFF6B6B)
+          break
         end
       end
       target = api.take_unload_request()
