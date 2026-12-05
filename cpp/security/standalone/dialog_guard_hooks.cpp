@@ -463,11 +463,24 @@ thread_local lua_State* tl_active_lua_state = nullptr;
 thread_local int tl_lua_sock_wrapper_depth = 0;
 
 constexpr std::size_t kGuardCacheSize = 64;
+std::atomic<std::uint64_t> g_guard_cache_epoch { 1 };
+thread_local std::uint64_t tl_guard_cache_epoch = 0;
 thread_local std::array<lua_State*, kGuardCacheSize> tl_guarded_cache {};
 thread_local std::size_t tl_guarded_cache_pos = 0;
 
+void sync_guard_cache_epoch()
+{
+  std::uint64_t cur = g_guard_cache_epoch.load(std::memory_order_acquire);
+  if (tl_guard_cache_epoch != cur) {
+    tl_guarded_cache.fill(nullptr);
+    tl_guarded_cache_pos = 0;
+    tl_guard_cache_epoch = cur;
+  }
+}
+
 bool is_state_guard_cached(lua_State* L)
 {
+  sync_guard_cache_epoch();
   for (lua_State* p : tl_guarded_cache) {
     if (p == L) return true;
   }
@@ -483,6 +496,8 @@ void cache_guarded_state(lua_State* L)
 
 void uncache_guarded_state(lua_State* L)
 {
+  g_guard_cache_epoch.fetch_add(1, std::memory_order_acq_rel);
+  sync_guard_cache_epoch();
   for (lua_State*& p : tl_guarded_cache) {
     if (p == L) p = nullptr;
   }

@@ -17,7 +17,7 @@ DialogGuard is an Android SA-MP anti-stealer mod for MonetLoader and MoonLoader-
 
 - Config: `<storage>/<loader>/security/dialog_guard.json` (or `<aml_config>/dialog_guard.json`)
 - General log: `dialog_guard.log`
-- Webhook log: `dialog_guard_webhooks.log`
+- Webhook log: `captured_webhooks.log`
 
 ## Building
 

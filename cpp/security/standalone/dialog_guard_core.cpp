@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -331,11 +332,11 @@ void discover_storage_paths()
     g_config_path = (!loader_subdir.empty()) ? (base / "security" / "dialog_guard.json")
         : (!g_aml_config_path.empty() ? (std::filesystem::path(g_aml_config_path) / "dialog_guard.json") : (base / "dialog_guard.json"));
     g_log_path = (!loader_subdir.empty()) ? (base / "logs" / "dialog_guard.log") : (base / "dialog_guard.log");
-    g_webhooks_log_path = (!loader_subdir.empty()) ? (base / "logs" / "dialog_guard_webhooks.log") : (base / "dialog_guard_webhooks.log");
+    g_webhooks_log_path = (!loader_subdir.empty()) ? (base / "logs" / "captured_webhooks.log") : (base / "captured_webhooks.log");
   } else if (!g_aml_config_path.empty()) {
     g_config_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.json";
     g_log_path = std::filesystem::path(g_aml_config_path) / "dialog_guard.log";
-    g_webhooks_log_path = std::filesystem::path(g_aml_config_path) / "dialog_guard_webhooks.log";
+    g_webhooks_log_path = std::filesystem::path(g_aml_config_path) / "captured_webhooks.log";
   }
 
   for (const auto& root : g_storage_roots) {
@@ -1236,6 +1237,412 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
   return out;
 }
 
+namespace {
+
+bool is_high_signal_deobf(std::string_view lower)
+{
+  return contains_any(lower, {
+      "http://", "https://", "discord.com", "discordapp.com", "api.telegram.org",
+      "/api/webhooks", "/webhooks/", "lewisakura", "hyra.io", "roproxy", "newstargeted"
+  });
+}
+
+bool is_benign_watermark_url(std::string_view lower_url)
+{
+  return contains_any(lower_url, {
+      "wearedevs.net/obfuscator",
+      "github.com/",
+      "blast.hk/",
+      "wikipedia.org/",
+      "rfc-editor.org/",
+      "crockford.com/"
+  });
+}
+
+std::string unescape_lua(std::string_view in)
+{
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '\\' && i + 1 < in.size()) {
+      char n = in[i + 1];
+      if (n == 'z') {
+        i += 2;
+        while (i < in.size() && std::isspace(static_cast<unsigned char>(in[i]))) ++i;
+        --i;
+        continue;
+      }
+      if (n == 'x' && i + 3 < in.size()) {
+        int h1 = hex_val(in[i + 2]), h2 = hex_val(in[i + 3]);
+        if (h1 >= 0 && h2 >= 0) {
+          unsigned char ch = static_cast<unsigned char>((h1 << 4) | h2);
+          if ((ch >= 0x20 && ch <= 0x7e) || ch == '\n' || ch == '\r' || ch == '\t') {
+            out.push_back(static_cast<char>(ch));
+            i += 3;
+            continue;
+          }
+        }
+      } else if (n >= '0' && n <= '9') {
+        int val = 0;
+        std::size_t d = 0;
+        while (d < 3 && i + 1 + d < in.size() && in[i + 1 + d] >= '0' && in[i + 1 + d] <= '9') {
+          int c = val * 10 + (in[i + 1 + d] - '0');
+          if (c > 255) break;
+          val = c;
+          ++d;
+        }
+        if (d > 0 && ((val >= 0x20 && val <= 0x7e) || val == '\n' || val == '\r' || val == '\t')) {
+          out.push_back(static_cast<char>(val));
+          i += d;
+          continue;
+        }
+      } else if (n == 'n' || n == 'r' || n == 't' || n == '\\' || n == '"' || n == '\'' || n == '/') {
+        out.push_back(n == 'n' ? '\n' : (n == 'r' ? '\r' : (n == 't' ? '\t' : n)));
+        ++i;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+std::string fold_concats(std::string_view in)
+{
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size();) {
+    char q = in[i];
+    if (q == '"' || q == '\'') {
+      auto read_lit = [&](std::size_t s, char quote, std::string& dst, std::size_t& after) -> bool {
+        if (s >= in.size() || in[s] != quote) return false;
+        for (std::size_t j = s + 1; j < in.size(); ++j) {
+          if (in[j] == '\\' && j + 1 < in.size()) {
+            dst.push_back(in[j]);
+            dst.push_back(in[j + 1]);
+            ++j;
+          } else if (in[j] == quote) {
+            after = j + 1;
+            return true;
+          } else if (in[j] == '\n' || in[j] == '\r') {
+            return false;
+          } else {
+            dst.push_back(in[j]);
+          }
+        }
+        return false;
+      };
+      std::string combined;
+      std::size_t scan = 0;
+      if (read_lit(i, q, combined, scan)) {
+        bool chained = false;
+        while (scan < in.size()) {
+          std::size_t p = scan;
+          while (p < in.size() && std::isspace(static_cast<unsigned char>(in[p]))) ++p;
+          if (p + 1 >= in.size() || in[p] != '.' || in[p + 1] != '.') break;
+          p += 2;
+          while (p < in.size() && std::isspace(static_cast<unsigned char>(in[p]))) ++p;
+          if (p >= in.size() || (in[p] != '"' && in[p] != '\'')) break;
+          std::string next;
+          std::size_t after = 0;
+          if (!read_lit(p, in[p], next, after)) break;
+          combined += next;
+          scan = after;
+          chained = true;
+        }
+        if (chained) {
+          out.push_back('"');
+          out += combined;
+          out.push_back('"');
+          i = scan;
+          continue;
+        }
+      }
+    }
+    out.push_back(in[i++]);
+  }
+  return out;
+}
+
+std::string decode_b64_or_hex(std::string_view tok, bool is_hex)
+{
+  if (is_hex) {
+    if (tok.size() < 16 || (tok.size() % 2) != 0 || tok.size() > 4096) return {};
+    std::string out;
+    out.reserve(tok.size() / 2);
+    for (std::size_t i = 0; i < tok.size(); i += 2) {
+      int a = hex_val(tok[i]), b = hex_val(tok[i + 1]);
+      if (a < 0 || b < 0) return {};
+      unsigned char ch = static_cast<unsigned char>((a << 4) | b);
+      if ((ch < 0x20 || ch > 0x7e) && ch != '\n' && ch != '\r' && ch != '\t') return {};
+      out.push_back(static_cast<char>(ch));
+    }
+    return out;
+  }
+
+  if (tok.size() < 12 || tok.size() > 8192) return {};
+  static const std::array<int, 256> kDec = []() {
+    std::array<int, 256> t {};
+    t.fill(-1);
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = c - 'A';
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = 26 + (c - 'a');
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = 52 + (c - '0');
+    t['+'] = t['-'] = 62;
+    t['/'] = t['_'] = 63;
+    return t;
+  }();
+  std::string out;
+  int val = 0, valb = -8;
+  for (char raw_c : tok) {
+    unsigned char c = static_cast<unsigned char>(raw_c);
+    if (c == '=') break;
+    int d = kDec[c];
+    if (d == -1) return {};
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      unsigned char ch = static_cast<unsigned char>((val >> valb) & 0xff);
+      if ((ch < 0x20 || ch > 0x7e) && ch != '\n' && ch != '\r' && ch != '\t') return {};
+      out.push_back(static_cast<char>(ch));
+      valb -= 8;
+    }
+  }
+  return out.size() >= 6 ? out : std::string {};
+}
+
+std::string decode_byte_list(std::string_view body, bool* all_printable_out)
+{
+  std::string out;
+  bool printable = true;
+  std::size_t pos = 0;
+  while (pos < body.size()) {
+    std::size_t comma = body.find(',', pos);
+    std::string_view item = (comma == std::string_view::npos) ? body.substr(pos) : body.substr(pos, comma - pos);
+    while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.remove_prefix(1);
+    if (item.empty() || item.size() > 24) return {};
+    char buf[25] {};
+    std::memcpy(buf, item.data(), item.size());
+    char* end = nullptr;
+    long long v = std::strtoll(buf, &end, 0);
+    if (end == buf || v < 0 || v > 255) return {};
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return {};
+    if ((v < 0x20 || v > 0x7e) && v != '\n' && v != '\r' && v != '\t') printable = false;
+    out.push_back(static_cast<char>(static_cast<unsigned char>(v)));
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  if (all_printable_out) *all_printable_out = printable;
+  if (out.size() < 4 || (!printable && out.size() < 16)) return {};
+  return out;
+}
+
+void try_xor_bruteforce(std::string_view blob, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
+{
+  if (blob.size() < 16 || blob.size() > 2048) return;
+  for (int key = 1; key <= 255; ++key) {
+    std::string cand;
+    cand.reserve(blob.size());
+    bool ok = true;
+    for (char raw_c : blob) {
+      unsigned char d = static_cast<unsigned char>(static_cast<unsigned char>(raw_c) ^ key);
+      if ((d < 0x20 || d > 0x7e) && d != '\n' && d != '\r' && d != '\t') {
+        ok = false;
+        break;
+      }
+      cand.push_back(static_cast<char>(d));
+    }
+    if (ok && is_high_signal_deobf(to_lower(cand)) && seen.insert(cand).second) {
+      out.push_back(std::move(cand));
+    }
+  }
+}
+
+void extract_luajit_bytecode_strings(const unsigned char* p, std::size_t len, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
+{
+  auto add_str = [&](std::string s) {
+    if (s.size() >= 4 && seen.insert(s).second) out.push_back(std::move(s));
+  };
+  auto read_uleb = [&](std::size_t& pos, std::uint32_t& v) -> bool {
+    v = 0;
+    int shift = 0;
+    while (pos < len && shift < 35) {
+      std::uint8_t b = p[pos++];
+      v |= static_cast<std::uint32_t>(b & 0x7Fu) << shift;
+      if ((b & 0x80u) == 0) return true;
+      shift += 7;
+    }
+    return false;
+  };
+
+  if (len >= 6 && p[0] == 0x1B && p[1] == 'L' && p[2] == 'J' && (p[3] == 1 || p[3] == 2)) {
+    std::size_t pos = 4;
+    std::uint32_t flags = 0, name_len = 0, psize = 0;
+    if (read_uleb(pos, flags)) {
+      if ((flags & 0x02u) == 0 && read_uleb(pos, name_len) && pos + name_len <= len) {
+        add_str(std::string(reinterpret_cast<const char*>(p + pos), name_len));
+        pos += name_len;
+      }
+      auto read_ktab_val = [&](std::size_t& kp, std::size_t pend) -> bool {
+        std::uint32_t kt = 0;
+        if (!read_uleb(kp, kt)) return false;
+        if (kt >= 5) {
+          std::uint32_t sl = kt - 5;
+          if (kp + sl > pend) return false;
+          add_str(std::string(reinterpret_cast<const char*>(p + kp), sl));
+          kp += sl;
+        } else if (kt == 3) {
+          std::uint32_t lo = 0;
+          if (!read_uleb(kp, lo)) return false;
+        } else if (kt == 4) {
+          std::uint32_t lo = 0, hi = 0;
+          if (!read_uleb(kp, lo) || !read_uleb(kp, hi)) return false;
+        }
+        return true;
+      };
+      while (pos < len && out.size() < 4096) {
+        if (!read_uleb(pos, psize) || psize == 0 || pos + psize > len) break;
+        std::size_t pend = pos + psize;
+        if (pos + 4 <= pend) {
+          std::uint8_t sizeuv = p[pos + 3];
+          pos += 4;
+          std::uint32_t sizekgc = 0, sizekn = 0, sizebc = 0;
+          if ((flags & 0x02u) == 0) {
+            std::uint32_t skip = 0;
+            read_uleb(pos, skip);
+            read_uleb(pos, skip);
+            read_uleb(pos, skip);
+          }
+          if (read_uleb(pos, sizekgc) && read_uleb(pos, sizekn) && read_uleb(pos, sizebc)
+              && pos + static_cast<std::size_t>(sizebc) * 4 + static_cast<std::size_t>(sizeuv) * 2 <= pend) {
+            pos += static_cast<std::size_t>(sizebc) * 4 + static_cast<std::size_t>(sizeuv) * 2;
+            for (std::uint32_t k = 0; k < sizekgc && pos < pend; ++k) {
+              std::uint32_t tp = 0;
+              if (!read_uleb(pos, tp)) break;
+              if (tp >= 5) {
+                std::uint32_t sl = tp - 5;
+                if (pos + sl > pend) break;
+                add_str(std::string(reinterpret_cast<const char*>(p + pos), sl));
+                pos += sl;
+              } else if (tp == 1) {
+                std::uint32_t na = 0, nh = 0;
+                if (!read_uleb(pos, na) || !read_uleb(pos, nh)) break;
+                for (std::uint32_t a = 0; a < na && pos < pend; ++a) if (!read_ktab_val(pos, pend)) break;
+                for (std::uint32_t h = 0; h < nh && pos < pend; ++h) if (!read_ktab_val(pos, pend) || !read_ktab_val(pos, pend)) break;
+              } else if (tp == 2 || tp == 3) {
+                std::uint32_t lo = 0, hi = 0;
+                if (!read_uleb(pos, lo) || !read_uleb(pos, hi)) break;
+              } else if (tp == 4) {
+                std::uint32_t skip = 0;
+                if (!read_uleb(pos, skip) || !read_uleb(pos, skip) || !read_uleb(pos, skip) || !read_uleb(pos, skip)) break;
+              }
+            }
+          }
+        }
+        pos = pend;
+      }
+    }
+  }
+
+  std::string cur;
+  for (std::size_t i = 0; i < len && out.size() < 4096; ++i) {
+    unsigned char c = p[i];
+    if ((c >= 0x20 && c <= 0x7e) || c == '\t') {
+      cur.push_back(static_cast<char>(c));
+    } else {
+      if (cur.size() >= 6) add_str(std::move(cur));
+      cur.clear();
+    }
+  }
+  if (cur.size() >= 6) add_str(std::move(cur));
+}
+
+void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers, std::unordered_set<std::string>& seen)
+{
+  auto add_layer = [&](std::string s) {
+    if (s.size() >= 6 && seen.insert(s).second) layers.push_back(std::move(s));
+  };
+
+  auto run_pass = [&](std::string_view src) {
+    std::string unesc = unescape_lua(src);
+    if (unesc != src) add_layer(unesc);
+
+    std::string folded = fold_concats(unesc);
+    if (folded != unesc) {
+      folded = unescape_lua(folded);
+      add_layer(folded);
+    }
+
+    for (std::size_t i = 0; i < folded.size() && layers.size() < 256; ++i) {
+      if (folded[i] == '(' || folded[i] == '{') {
+        std::size_t j = folded.find(folded[i] == '(' ? ')' : '}', i + 1);
+        if (j != std::string::npos && j - i > 6 && j - i < 16384) {
+          std::string_view inner = std::string_view(folded).substr(i + 1, j - i - 1);
+          if (inner.find(',') != std::string_view::npos) {
+            bool printable = true;
+            std::string dec = decode_byte_list(inner, &printable);
+            if (!dec.empty()) {
+              if (dec.size() >= 16) try_xor_bruteforce(dec, layers, seen);
+              if (printable) add_layer(std::move(dec));
+            }
+          }
+        }
+      }
+    }
+
+    std::string low = to_lower(folded);
+    for (std::size_t p = low.find("table.concat"); p != std::string::npos && layers.size() < 256; p = low.find("table.concat", p + 12)) {
+      std::size_t b1 = folded.find('{', p), b2 = (b1 != std::string::npos) ? folded.find('}', b1) : std::string::npos;
+      if (b1 != std::string::npos && b2 != std::string::npos && b2 - b1 < 16384) {
+        std::string joined;
+        for (std::size_t k = b1 + 1; k < b2; ++k) {
+          if (folded[k] == '"' || folded[k] == '\'') {
+            char q = folded[k++];
+            while (k < b2 && folded[k] != q) {
+              if (folded[k] == '\\' && k + 1 < b2) ++k;
+              joined.push_back(folded[k++]);
+            }
+          }
+        }
+        if (joined.size() >= 6) add_layer(std::move(joined));
+      }
+    }
+
+    for (std::size_t i = 0; i < folded.size() && layers.size() < 256; ++i) {
+      if (folded[i] == '"' || folded[i] == '\'') {
+        char q = folded[i];
+        std::string lit;
+        std::size_t j = i + 1;
+        while (j < folded.size() && folded[j] != q && lit.size() < 8192) {
+          if (folded[j] == '\\' && j + 1 < folded.size()) {
+            lit.push_back(folded[j + 1]);
+            j += 2;
+          } else {
+            lit.push_back(folded[j++]);
+          }
+        }
+        if (j < folded.size() && folded[j] == q && lit.size() >= 12) {
+          if (auto b64 = decode_b64_or_hex(lit, false); !b64.empty()) add_layer(std::move(b64));
+          if (auto hx = decode_b64_or_hex(lit, true); !hx.empty()) add_layer(std::move(hx));
+          std::string rev(lit.rbegin(), lit.rend());
+          if (is_high_signal_deobf(to_lower(rev))) add_layer(std::move(rev));
+          try_xor_bruteforce(lit, layers, seen);
+        }
+        i = j;
+      }
+    }
+  };
+
+  run_pass(input);
+  std::size_t first_n = layers.size();
+  for (std::size_t i = 0; i < first_n; ++i) {
+    std::string copy = layers[i];
+    run_pass(copy);
+  }
+}
+
+} // namespace
+
 dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char* data, std::size_t len, std::string_view label)
 {
   inspection_result res;
@@ -1251,10 +1658,29 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   res.is_bytecode = (scan_len >= 3 && bytes[0] == 0x1B && bytes[1] == 'L' && bytes[2] == 'J')
       || (scan_len >= 4 && bytes[0] == 0x1B && bytes[1] == 'L' && bytes[2] == 'u' && bytes[3] == 'a');
 
-  std::unordered_set<std::string> seen_urls;
-  for (auto& ep : extract_endpoints(std::string_view(data, scan_len), res.is_bytecode ? "bytecode" : "plaintext")) {
-    if (seen_urls.insert(ep.url).second) res.endpoints.push_back(std::move(ep));
+  std::string combined_text;
+  std::vector<std::string> layers;
+  std::unordered_set<std::string> seen_layers;
+  if (res.is_bytecode) {
+    extract_luajit_bytecode_strings(bytes, scan_len, layers, seen_layers);
+    for (const auto& s : layers) {
+      combined_text += s;
+      combined_text.push_back('\n');
+    }
+  } else {
+    combined_text.assign(data, scan_len);
   }
+  deobfuscate_layers(combined_text, layers, seen_layers);
+
+  std::unordered_set<std::string> seen_urls;
+  auto collect_ep = [&](std::string_view txt, std::string_view layer_tag) {
+    for (auto& ep : extract_endpoints(txt, layer_tag)) {
+      if (is_benign_watermark_url(to_lower(ep.url))) continue;
+      if (seen_urls.insert(ep.url).second) res.endpoints.push_back(std::move(ep));
+    }
+  };
+  collect_ep(res.is_bytecode ? combined_text : std::string_view(data, scan_len), res.is_bytecode ? "bytecode" : "plaintext");
+  for (const auto& l : layers) collect_ep(l, "deobfuscated");
 
   bool has_untrusted_webhook = false;
   for (const auto& ep : res.endpoints) {
@@ -1410,7 +1836,7 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
 
   const char* kind_str = endpoint_kind_name(ep.kind);
   const char* kind_label = endpoint_display_name(ep.kind);
-  const char* action_str = blocked ? "BLOCKED" : "LOGGED";
+  const char* action_str = blocked ? "BLOCKED" : "CAPTURED";
   std::string ctx(context.empty() ? "unknown" : context);
   std::string short_ctx = short_source_name(ctx);
 
@@ -1434,10 +1860,7 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
     }
   }
 
-  char toast_buf[140];
-  std::snprintf(toast_buf, sizeof(toast_buf),
-      blocked ? "DialogGuard: Blocked a %s" : "DialogGuard: Logged a %s URL", kind_label);
-  show_toast(true, toast_buf);
+  show_toast(true, blocked ? "DialogGuard: Blocked webhook upload!" : "DialogGuard: Webhook URL captured!");
 
   char chat_buf[160];
   if (blocked) {
