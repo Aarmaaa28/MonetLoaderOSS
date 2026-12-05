@@ -115,7 +115,8 @@ bool is_high_signal(std::string_view lower)
   return contains_any(lower, {
       "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com",
       "api.telegram.org", "/api/webhooks", "/webhooks/", "lewisakura.moe",
-      "lewisakura.dev", "hyra.io", "onsendrpc", "onsenddialogresponse",
+      "lewisakura.dev", "hyra.io", "hyra.dev", "roproxy.com", "newstargeted.com",
+      "onsendrpc", "onsenddialogresponse",
       "onshowdialog", "samphasdialogrespond", "sampget", "sampsend",
       "sendmessage", "senddocument", "asynchttprequest", "downloadurltofile",
       "socket.http", "socket.connect", "ssl.https", "ssl.wrap", "requests",
@@ -544,6 +545,18 @@ std::string normalize_url_escapes(std::string_view in)
     if (in[i] == '\\' && i + 1 < in.size() && in[i + 1] == '/') {
       out.push_back('/');
       ++i;
+    } else if (in[i] == '\\' && i + 5 < in.size() && (in[i + 1] == 'u' || in[i + 1] == 'U')
+               && in[i + 2] == '0' && in[i + 3] == '0') {
+      int h1 = hex_val(in[i + 4]), h2 = hex_val(in[i + 5]);
+      if (h1 >= 0 && h2 >= 0) {
+        unsigned char ch = static_cast<unsigned char>((h1 << 4) | h2);
+        if (ch >= 0x20 && ch <= 0x7e) {
+          out.push_back(static_cast<char>(ch));
+          i += 5;
+          continue;
+        }
+      }
+      out.push_back(in[i]);
     } else if (in[i] == '%' && i + 2 < in.size()) {
       int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
       if (h1 >= 0 && h2 >= 0) {
@@ -740,6 +753,8 @@ bool is_printable_text(std::string_view s)
   return !s.empty();
 }
 
+bool eval_lua_num_expr(std::string_view expr, long long& out);
+
 std::string decode_byte_list(std::string_view body, bool* all_printable_out)
 {
   std::string out;
@@ -754,14 +769,23 @@ std::string decode_byte_list(std::string_view body, bool* all_printable_out)
       if (comma == std::string_view::npos) break;
       return {};
     }
-    if (item.size() > 24) return {};
-    char buf[25] {};
-    std::memcpy(buf, item.data(), item.size());
-    char* end = nullptr;
-    long long v = std::strtoll(buf, &end, 0);
-    if (end == buf || v < 0 || v > 255) return {};
-    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-    if (*end != '\0') return {};
+    if (item.size() > 160) return {};
+    long long v = -1;
+    bool parsed = false;
+    if (item.size() <= 24) {
+      char buf[25] {};
+      std::memcpy(buf, item.data(), item.size());
+      char* end = nullptr;
+      v = std::strtoll(buf, &end, 0);
+      if (end != buf) {
+        while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end == '\0') parsed = true;
+      }
+    }
+    if (!parsed) {
+      if (!eval_lua_num_expr(item, v)) return {};
+    }
+    if (v < 0 || v > 255) return {};
     if ((v < 0x20 || v > 0x7e) && v != '\n' && v != '\r' && v != '\t') printable = false;
     out.push_back(static_cast<char>(static_cast<unsigned char>(v)));
     if (comma == std::string_view::npos) break;
@@ -770,6 +794,54 @@ std::string decode_byte_list(std::string_view body, bool* all_printable_out)
   if (all_printable_out) *all_printable_out = printable;
   if (out.size() < 4 || (!printable && out.size() < 12)) return {};
   return out;
+}
+
+void try_repeating_xor_crib(std::string_view blob, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
+{
+  if (blob.size() < 24 || blob.size() > 8192) return;
+  static constexpr std::string_view kCribs[] = {
+      "https://discord.com/api/",
+      "https://discordapp.com/api/",
+      "https://api.telegram.org/bot",
+      "/api/webhooks/"
+  };
+  for (std::string_view crib : kCribs) {
+    if (blob.size() < crib.size()) continue;
+    for (std::size_t off = 0; off + crib.size() <= blob.size(); ++off) {
+      for (std::size_t klen = 2; klen <= 16 && klen <= crib.size() - 4; ++klen) {
+        bool consistent = true;
+        std::array<unsigned char, 16> key {};
+        for (std::size_t i = 0; i < klen; ++i) {
+          key[i] = static_cast<unsigned char>(blob[off + i]) ^ static_cast<unsigned char>(crib[i]);
+        }
+        for (std::size_t i = klen; i < crib.size(); ++i) {
+          unsigned char dec = static_cast<unsigned char>(blob[off + i]) ^ key[i % klen];
+          if (dec != static_cast<unsigned char>(crib[i])) {
+            consistent = false;
+            break;
+          }
+        }
+        if (!consistent) continue;
+
+        std::string cand;
+        cand.reserve(blob.size());
+        bool all_ok = true;
+        for (std::size_t i = 0; i < blob.size(); ++i) {
+          std::size_t ki = (i >= off) ? ((i - off) % klen) : ((klen - ((off - i) % klen)) % klen);
+          unsigned char d = static_cast<unsigned char>(blob[i]) ^ key[ki];
+          if ((d < 0x20 || d > 0x7e) && d != '\n' && d != '\r' && d != '\t') {
+            all_ok = false;
+            break;
+          }
+          cand.push_back(static_cast<char>(d));
+        }
+        if (all_ok && seen.insert(cand).second) {
+          out.push_back(std::move(cand));
+          return;
+        }
+      }
+    }
+  }
 }
 
 void try_xor_bruteforce(std::string_view blob, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
@@ -800,6 +872,7 @@ void try_xor_bruteforce(std::string_view blob, std::vector<std::string>& out, st
       out.push_back(std::move(cand_sub));
     }
   }
+  try_repeating_xor_crib(blob, out, seen);
 }
 
 void extract_luajit_bytecode_strings(const unsigned char* p, std::size_t len, std::vector<std::string>& out, std::unordered_set<std::string>& seen)
@@ -1240,6 +1313,42 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
   };
 
   auto scan_quoted = [&](std::string_view text) {
+    auto process_literal = [&](std::string_view raw_slice, const std::string& lit) {
+      std::string raw_lit = (raw_slice.find('\\') != std::string_view::npos)
+          ? unescape_lua_raw(raw_slice)
+          : std::string(raw_slice);
+
+      if (!prom_tables.empty() && raw_lit.size() >= 4 && raw_lit.size() < 65536) {
+        for (const auto& pt : prom_tables) {
+          for (int skip_prefix = 0; skip_prefix <= 1; ++skip_prefix) {
+            if (skip_prefix == 1 && raw_lit.size() < 5) continue;
+            std::string dec = decode_with_prometheus_table(std::string_view(raw_lit).substr(static_cast<std::size_t>(skip_prefix)), pt);
+            if (dec.size() >= 4 && is_printable_text(dec)) {
+              add_layer(std::move(dec));
+              break;
+            }
+          }
+        }
+      }
+
+      if (lit.size() >= 10) {
+        decode_raw_blob(decode_b64_or_hex_raw(lit, false));
+        decode_raw_blob(decode_b64_or_hex_raw(lit, true));
+        std::string rev(lit.rbegin(), lit.rend());
+        if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
+        try_xor_bruteforce(lit, layers, seen);
+      }
+      if (raw_slice.size() > 10 && raw_slice.size() < 65536 && raw_slice.find('\\') != std::string_view::npos) {
+        const auto* rp = reinterpret_cast<const unsigned char*>(raw_lit.data());
+        if ((raw_lit.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
+            || (raw_lit.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
+          extract_luajit_bytecode_strings(rp, raw_lit.size(), layers, seen);
+        } else if (raw_lit.size() >= 10) {
+          try_xor_bruteforce(raw_lit, layers, seen);
+        }
+      }
+    };
+
     for (std::size_t i = 0; i < text.size() && layers.size() < kMaxLayers; ++i) {
       if (text[i] == '"' || text[i] == '\'') {
         char q = text[i];
@@ -1254,42 +1363,25 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
           }
         }
         if (j < text.size() && text[j] == q) {
-          std::string_view raw_slice = text.substr(i + 1, j - i - 1);
-          std::string raw_lit = (raw_slice.find('\\') != std::string_view::npos)
-              ? unescape_lua_raw(raw_slice)
-              : std::string(raw_slice);
-
-          if (!prom_tables.empty() && raw_lit.size() >= 4 && raw_lit.size() < 65536) {
-            for (const auto& pt : prom_tables) {
-              for (int skip_prefix = 0; skip_prefix <= 1; ++skip_prefix) {
-                if (skip_prefix == 1 && raw_lit.size() < 5) continue;
-                std::string dec = decode_with_prometheus_table(std::string_view(raw_lit).substr(static_cast<std::size_t>(skip_prefix)), pt);
-                if (dec.size() >= 4 && is_printable_text(dec)) {
-                  add_layer(std::move(dec));
-                  break;
-                }
-              }
-            }
-          }
-
-          if (lit.size() >= 10) {
-            decode_raw_blob(decode_b64_or_hex_raw(lit, false));
-            decode_raw_blob(decode_b64_or_hex_raw(lit, true));
-            std::string rev(lit.rbegin(), lit.rend());
-            if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
-            try_xor_bruteforce(lit, layers, seen);
-          }
-          if (raw_slice.size() > 10 && raw_slice.size() < 65536 && raw_slice.find('\\') != std::string_view::npos) {
-            const auto* rp = reinterpret_cast<const unsigned char*>(raw_lit.data());
-            if ((raw_lit.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
-                || (raw_lit.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
-              extract_luajit_bytecode_strings(rp, raw_lit.size(), layers, seen);
-            } else if (raw_lit.size() >= 10) {
-              try_xor_bruteforce(raw_lit, layers, seen);
-            }
-          }
+          process_literal(text.substr(i + 1, j - i - 1), lit);
         }
         i = j;
+      } else if (text[i] == '[' && i + 1 < text.size() && (text[i + 1] == '[' || text[i + 1] == '=')) {
+        std::size_t eq = 0;
+        std::size_t p = i + 1;
+        while (p < text.size() && text[p] == '=' && eq < 16) { ++eq; ++p; }
+        if (p < text.size() && text[p] == '[') {
+          std::size_t content_start = p + 1;
+          std::string close_pat = "]" + std::string(eq, '=') + "]";
+          std::size_t close_pos = text.find(close_pat, content_start);
+          if (close_pos != std::string_view::npos && close_pos > content_start) {
+            std::size_t slice_len = std::min<std::size_t>(close_pos - content_start, 65536);
+            std::string_view raw_slice = text.substr(content_start, slice_len);
+            if (is_printable_text(raw_slice)) add_layer(std::string(raw_slice));
+            process_literal(raw_slice, std::string(raw_slice));
+            i = close_pos + close_pat.size() - 1;
+          }
+        }
       }
     }
   };
@@ -1409,23 +1501,30 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
 dg_standalone::endpoint_kind detect_payload_endpoint_kind(std::string_view text)
 {
   if (text.empty()) return dg_standalone::endpoint_kind::generic_http;
-  std::string norm = normalize_url_escapes(text.substr(0, std::min<std::size_t>(text.size(), 16384)));
+  std::string norm = normalize_url_escapes(text.substr(0, std::min<std::size_t>(text.size(), 32768)));
   std::string l = to_lower(norm);
 
-  // Discord webhook JSON / forwarder payload
-  if ((l.find("\"embeds\"") != std::string::npos
-       && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"" }))
-      || (l.find("\"username\"") != std::string::npos && l.find("\"content\"") != std::string::npos
-          && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"" }))
+  // Discord webhook JSON / multipart / forwarder payload
+  if (((l.find("\"embeds\"") != std::string::npos || l.find("\\\"embeds\\\"") != std::string::npos)
+       && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"",
+                            "\\\"fields\\\"", "\\\"title\\\"", "\\\"description\\\"" }))
+      || ((l.find("\"username\"") != std::string::npos || l.find("\\\"username\\\"") != std::string::npos)
+          && (l.find("\"content\"") != std::string::npos || l.find("\\\"content\\\"") != std::string::npos)
+          && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"", "\\\"embeds\\\"" }))
+      || (l.find("name=\"payload_json\"") != std::string::npos
+          && contains_any(l, { "\"embeds\"", "\"content\"", "\"username\"", "discord" }))
       || contains_any(l, { "\"webhook_url\"", "\"webhookurl\"", "\"discord_webhook\"", "discord_webhook=" })) {
     return dg_standalone::endpoint_kind::discord_webhook;
   }
 
-  // Telegram Bot API payload (JSON or form-urlencoded)
-  if ((l.find("\"chat_id\"") != std::string::npos
-       && contains_any(l, { "\"text\"", "\"parse_mode\"", "\"document\"", "\"caption\"", "\"photo\"", "\"disable_web_page_preview\"" }))
+  // Telegram Bot API payload (JSON, form-urlencoded, or multipart/form-data)
+  if (((l.find("\"chat_id\"") != std::string::npos || l.find("\\\"chat_id\\\"") != std::string::npos)
+       && contains_any(l, { "\"text\"", "\"parse_mode\"", "\"document\"", "\"caption\"", "\"photo\"", "\"disable_web_page_preview\"",
+                            "\\\"text\\\"", "\\\"parse_mode\\\"" }))
       || (l.find("chat_id=") != std::string::npos
-          && contains_any(l, { "text=", "parse_mode=", "document=", "caption=" }))) {
+          && contains_any(l, { "text=", "parse_mode=", "document=", "caption=", "photo=" }))
+      || (l.find("name=\"chat_id\"") != std::string::npos
+          && contains_any(l, { "name=\"document\"", "name=\"photo\"", "name=\"text\"", "name=\"caption\"" }))) {
     return dg_standalone::endpoint_kind::telegram_bot_api;
   }
 
@@ -1440,7 +1539,8 @@ bool is_discord_host(std::string_view host)
 bool is_discord_proxy_host(std::string_view host)
 {
   return host_matches(host, "lewisakura.moe") || host_matches(host, "lewisakura.dev")
-      || host_matches(host, "hyra.io");
+      || host_matches(host, "hyra.io") || host_matches(host, "hyra.dev")
+      || host_matches(host, "discord.roproxy.com") || host_matches(host, "webhook.newstargeted.com");
 }
 
 bool has_discord_webhook_path(std::string_view lower_url)
@@ -1991,7 +2091,8 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endp
   for (const char* marker : {
       "discord.com/api/", "discordapp.com/api/", "ptb.discord.com/api/",
       "canary.discord.com/api/", "webhook.lewisakura.moe/", "webhook.lewisakura.dev/",
-      "hooks.hyra.io/", "api.telegram.org/bot"
+      "hooks.hyra.io/", "hooks.hyra.dev/", "discord.roproxy.com/",
+      "webhook.newstargeted.com/", "api.telegram.org/bot", "api.telegram.org/file/bot"
   }) {
     std::size_t mlen = std::strlen(marker);
     for (std::size_t p = lower.find(marker); p != std::string::npos; p = lower.find(marker, p + mlen)) {
@@ -2010,6 +2111,31 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endp
         if (ep.kind == endpoint_kind::telegram_bot_api && !chat_id.empty()) ep.detail = "chat_id=" + chat_id;
         eps.push_back(std::move(ep));
       }
+    }
+  }
+
+  // Standalone Discord webhook path (/api/webhooks/<snowflake>/<token> or /api/vN/webhooks/<snowflake>/<token>)
+  for (std::size_t p = lower.find("/api/"); p != std::string::npos; p = lower.find("/api/", p + 5)) {
+    std::size_t q = p + 5;
+    if (q < lower.size() && lower[q] == 'v') {
+      std::size_t d = q + 1;
+      while (d < lower.size() && lower[d] >= '0' && lower[d] <= '9') ++d;
+      if (d > q + 1 && d < lower.size() && lower[d] == '/') q = d + 1;
+    }
+    if (lower.compare(q, 9, "webhooks/") != 0) continue;
+    std::size_t id_s = q + 9;
+    std::size_t id_e = id_s;
+    while (id_e < text.size() && text[id_e] >= '0' && text[id_e] <= '9') ++id_e;
+    if (id_e - id_s < 15 || id_e - id_s > 22 || id_e >= text.size() || text[id_e] != '/') continue;
+    std::size_t tok_s = id_e + 1;
+    std::size_t tok_e = tok_s;
+    while (tok_e < text.size() && (std::isalnum(static_cast<unsigned char>(text[tok_e])) || text[tok_e] == '_' || text[tok_e] == '-')) ++tok_e;
+    if (tok_e - tok_s < 20) continue;
+    std::string frag(text.substr(p, tok_e - p));
+    std::string canonical = "https://discord.com" + frag;
+    bool dup = std::any_of(eps.begin(), eps.end(), [&](const auto& e) { return e.url.find(frag) != std::string::npos; });
+    if (!dup && seen.insert(canonical).second) {
+      eps.push_back({ endpoint_kind::discord_webhook, std::move(canonical), "webhook_path_fragment", std::string(layer) });
     }
   }
 
