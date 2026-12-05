@@ -955,15 +955,472 @@ bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
   return ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api;
 }
 
-std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view raw_text, std::string_view layer)
+std::vector<dg_standalone::extracted_endpoint> extract_endpoints_impl(
+    std::string_view raw_text, std::string_view layer, int depth);
+
+bool decode_base64_token(std::string_view tok, std::string& out)
 {
+  auto b64_val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+  };
+  out.clear();
+  if (tok.size() < 24) return false;
+  out.reserve((tok.size() * 3) / 4);
+  std::uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char ch : tok) {
+    if (ch == '=') break;
+    int v = b64_val(ch);
+    if (v < 0) return false;
+    acc = (acc << 6) | static_cast<std::uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+    }
+  }
+  return out.size() >= 18;
+}
+
+bool mostly_printable_ascii(std::string_view s)
+{
+  if (s.empty()) return false;
+  std::size_t ok = 0;
+  for (unsigned char c : s) {
+    if ((c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\r' || c == '\n') ++ok;
+  }
+  return ok * 10 >= s.size() * 8;
+}
+
+void push_endpoints_unique(
+    std::vector<dg_standalone::extracted_endpoint>& dst,
+    std::unordered_set<std::string>& seen,
+    std::vector<dg_standalone::extracted_endpoint>&& found)
+{
+  for (auto& ep : found) {
+    if (ep.kind != dg_standalone::endpoint_kind::generic_http && seen.insert(ep.url).second) {
+      dst.push_back(std::move(ep));
+    }
+  }
+}
+
+void crack_byte_blob_endpoints(
+    const std::vector<std::uint8_t>& blob,
+    std::string_view layer,
+    int depth,
+    std::vector<dg_standalone::extracted_endpoint>& eps,
+    std::unordered_set<std::string>& seen,
+    bool skip_direct = false)
+{
+  if (blob.size() < 16 || depth >= 2) return;
+  const std::size_t initial_count = eps.size();
+
+  // Direct printable pass
+  if (!skip_direct) {
+    std::string direct;
+    direct.reserve(blob.size());
+    std::size_t printable = 0;
+    for (std::uint8_t b : blob) {
+      if ((b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\r' || b == '\n') {
+        direct.push_back(static_cast<char>(b));
+        ++printable;
+      } else {
+        direct.push_back(' ');
+      }
+    }
+    if (printable * 10 >= blob.size() * 7) {
+      push_endpoints_unique(eps, seen, extract_endpoints_impl(direct, layer, depth + 1));
+      if (eps.size() > initial_count) return;
+    }
+  }
+
+  auto try_decoded_window = [&](std::size_t hit_pos, const auto& decode_byte_fn) {
+    std::size_t win_start = (blob.size() <= 16384 || hit_pos < 128) ? 0 : (hit_pos - 128);
+    std::size_t win_end = (blob.size() <= 16384) ? blob.size() : std::min(blob.size(), hit_pos + 640);
+    std::string decoded;
+    decoded.reserve(win_end - win_start);
+    for (std::size_t idx = win_start; idx < win_end; ++idx) {
+      std::uint8_t ch = decode_byte_fn(idx);
+      decoded.push_back((ch >= 0x20 && ch <= 0x7e) ? static_cast<char>(ch) : ' ');
+    }
+    push_endpoints_unique(eps, seen, extract_endpoints_impl(decoded, layer, depth + 1));
+  };
+
+  // Single-byte XOR, additive Caesar, and rolling XOR (+/- idx)
+  static constexpr const char* kSingleCribs[] = {
+    "https://", "http://", "discord.com", "discordapp.com",
+    "/api/webhooks/", "/webhooks/", "api.telegram.org", "lewisakura"
+  };
+  for (const char* crib : kSingleCribs) {
+    std::size_t clen = std::strlen(crib);
+    if (blob.size() < clen) continue;
+    for (std::size_t i = 0; i + clen <= blob.size(); ++i) {
+      // 1) Constant XOR key
+      std::uint8_t xk = static_cast<std::uint8_t>(blob[i] ^ static_cast<std::uint8_t>(crib[0]));
+      bool xor_ok = true;
+      for (std::size_t j = 1; j < clen; ++j) {
+        std::uint8_t dec = static_cast<std::uint8_t>(blob[i + j] ^ xk);
+        if (static_cast<char>(std::tolower(dec)) != crib[j]) { xor_ok = false; break; }
+      }
+      if (xor_ok) {
+        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
+          return static_cast<std::uint8_t>(blob[idx] ^ xk);
+        });
+        if (eps.size() > initial_count) return;
+      }
+
+      // 2) Constant Caesar offset
+      std::uint8_t ck = static_cast<std::uint8_t>(blob[i] - static_cast<std::uint8_t>(crib[0]));
+      if (ck != 0) {
+        bool cae_ok = true;
+        for (std::size_t j = 1; j < clen; ++j) {
+          std::uint8_t dec = static_cast<std::uint8_t>(blob[i + j] - ck);
+          if (static_cast<char>(std::tolower(dec)) != crib[j]) { cae_ok = false; break; }
+        }
+        if (cae_ok) {
+          try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
+            return static_cast<std::uint8_t>(blob[idx] - ck);
+          });
+          if (eps.size() > initial_count) return;
+        }
+      }
+
+      // 3) Rolling XOR (+idx / -idx)
+      bool rplus_ok = true, rminus_ok = true;
+      for (std::size_t j = 1; j < clen; ++j) {
+        std::uint8_t dec_p = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>((xk + j) & 0xFFu));
+        std::uint8_t dec_m = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>((xk - j) & 0xFFu));
+        if (static_cast<char>(std::tolower(dec_p)) != crib[j]) rplus_ok = false;
+        if (static_cast<char>(std::tolower(dec_m)) != crib[j]) rminus_ok = false;
+        if (!rplus_ok && !rminus_ok) break;
+      }
+      if (rplus_ok) {
+        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
+          std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
+          std::uint8_t key = static_cast<std::uint8_t>((static_cast<std::ptrdiff_t>(xk) + rel) & 0xFF);
+          return static_cast<std::uint8_t>(blob[idx] ^ key);
+        });
+        if (eps.size() > initial_count) return;
+      }
+      if (rminus_ok) {
+        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
+          std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
+          std::uint8_t key = static_cast<std::uint8_t>((static_cast<std::ptrdiff_t>(xk) - rel) & 0xFF);
+          return static_cast<std::uint8_t>(blob[idx] ^ key);
+        });
+        if (eps.size() > initial_count) return;
+      }
+    }
+  }
+
+  // Repeating multi-byte XOR key (period 2..32)
+  static constexpr const char* kMultiCribs[] = {
+    "discord.com/api/webhooks",
+    "discordapp.com/api/webhooks",
+    "api.telegram.org/bot",
+    "https://discord.com/",
+    "https://discordapp.com/"
+  };
+  for (const char* crib : kMultiCribs) {
+    std::size_t clen = std::strlen(crib);
+    if (blob.size() < clen) continue;
+    std::array<std::uint8_t, 32> ks {};
+    for (std::size_t i = 0; i + clen <= blob.size(); ++i) {
+      for (std::size_t j = 0; j < clen; ++j) {
+        ks[j] = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>(crib[j]));
+      }
+      std::size_t max_p = std::min<std::size_t>(20, clen - 4);
+      for (std::size_t p = 2; p <= max_p; ++p) {
+        bool periodic = true;
+        for (std::size_t j = p; j < clen; ++j) {
+          if (ks[j] != ks[j % p]) { periodic = false; break; }
+        }
+        if (periodic) {
+          try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
+            std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
+            std::ptrdiff_t ip = static_cast<std::ptrdiff_t>(p);
+            std::size_t kidx = static_cast<std::size_t>(((rel % ip) + ip) % ip);
+            return static_cast<std::uint8_t>(blob[idx] ^ ks[kidx]);
+          });
+          if (eps.size() > initial_count) return;
+        }
+      }
+    }
+  }
+}
+
+void deobfuscate_and_scan_endpoints(
+    std::string_view raw_text,
+    std::string_view base_layer,
+    std::vector<dg_standalone::extracted_endpoint>& eps,
+    std::unordered_set<std::string>& seen)
+{
+  std::string deobf_layer = std::string(base_layer) + "_deobf";
+  std::size_t scan_len = std::min<std::size_t>(raw_text.size(), kMaxStaticScanBytes);
+  std::string_view text = raw_text.substr(0, scan_len);
+
+  std::vector<std::vector<std::uint8_t>> byte_blobs;
+  auto push_blob = [&](std::vector<std::uint8_t>&& b) {
+    if (b.size() >= 16 && byte_blobs.size() < 256) {
+      byte_blobs.push_back(std::move(b));
+    }
+  };
+
+  // Pass A: Unescape Lua \ddd, \xHH, \/, \u00XX, %XX and collect raw escaped byte blobs
+  bool has_escapes = (text.find("\\x") != std::string_view::npos || text.find("\\X") != std::string_view::npos);
+  if (!has_escapes) {
+    for (std::size_t p = text.find('\\'); p != std::string_view::npos; p = text.find('\\', p + 1)) {
+      if (p + 1 < text.size() && text[p + 1] >= '0' && text[p + 1] <= '9') { has_escapes = true; break; }
+    }
+  }
+
+  std::string unescaped;
+  if (has_escapes || text.find("\\/") != std::string_view::npos || text.find("\\u00") != std::string_view::npos) {
+    unescaped.reserve(text.size());
+    std::vector<std::uint8_t> cur_run;
+    std::size_t esc_in_run = 0;
+    auto flush_run = [&]() {
+      if (esc_in_run >= 8 && cur_run.size() >= 16) {
+        push_blob(std::move(cur_run));
+      }
+      cur_run.clear();
+      esc_in_run = 0;
+    };
+
+    for (std::size_t i = 0; i < text.size(); ++i) {
+      char c = text[i];
+      if (c == '\\' && i + 1 < text.size()) {
+        char nx = text[i + 1];
+        if ((nx == 'x' || nx == 'X') && i + 3 < text.size()) {
+          int h1 = hex_val(text[i + 2]), h2 = hex_val(text[i + 3]);
+          if (h1 >= 0 && h2 >= 0) {
+            std::uint8_t val = static_cast<std::uint8_t>((h1 << 4) | h2);
+            cur_run.push_back(val);
+            ++esc_in_run;
+            unescaped.push_back((val >= 0x20 && val <= 0x7e) ? static_cast<char>(val) : ' ');
+            i += 3;
+            continue;
+          }
+        } else if (nx >= '0' && nx <= '9') {
+          unsigned int val = 0;
+          std::size_t d = 0;
+          while (d < 3 && i + 1 + d < text.size() && text[i + 1 + d] >= '0' && text[i + 1 + d] <= '9') {
+            unsigned int next_val = val * 10u + static_cast<unsigned int>(text[i + 1 + d] - '0');
+            if (next_val > 255u) break;
+            val = next_val;
+            ++d;
+          }
+          if (d > 0) {
+            std::uint8_t b = static_cast<std::uint8_t>(val);
+            cur_run.push_back(b);
+            ++esc_in_run;
+            unescaped.push_back((b >= 0x20 && b <= 0x7e) ? static_cast<char>(b) : ' ');
+            i += d;
+            continue;
+          }
+        } else if (nx == '/') {
+          cur_run.push_back('/');
+          unescaped.push_back('/');
+          ++i;
+          continue;
+        } else if ((nx == 'u' || nx == 'U') && i + 5 < text.size() && text[i + 2] == '0' && text[i + 3] == '0') {
+          int h1 = hex_val(text[i + 4]), h2 = hex_val(text[i + 5]);
+          if (h1 >= 0 && h2 >= 0) {
+            std::uint8_t val = static_cast<std::uint8_t>((h1 << 4) | h2);
+            cur_run.push_back(val);
+            ++esc_in_run;
+            unescaped.push_back((val >= 0x20 && val <= 0x7e) ? static_cast<char>(val) : ' ');
+            i += 5;
+            continue;
+          }
+        } else if (nx == '"' || nx == '\'' || nx == '\\') {
+          flush_run();
+          unescaped.push_back(nx);
+          ++i;
+          continue;
+        }
+      }
+      if (c == '"' || c == '\'' || c == '\n' || c == '\r') {
+        flush_run();
+      } else if (esc_in_run > 0 || (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7e)) {
+        if (cur_run.size() < 65536) cur_run.push_back(static_cast<std::uint8_t>(c));
+      }
+      unescaped.push_back(c);
+    }
+    flush_run();
+
+    if (!unescaped.empty()) {
+      push_endpoints_unique(eps, seen, extract_endpoints_impl(unescaped, deobf_layer, 1));
+    }
+  }
+
+  std::string_view active_text = unescaped.empty() ? text : std::string_view(unescaped);
+
+  // Pass B: Collapse split string literals ("https://" .. "discord.com" or {"https://", "discord.com"})
+  if (active_text.find("..") != std::string_view::npos || active_text.find("\",") != std::string_view::npos
+      || active_text.find("',") != std::string_view::npos) {
+    std::string collapsed;
+    collapsed.reserve(active_text.size());
+    for (std::size_t i = 0; i < active_text.size(); ++i) {
+      char c = active_text[i];
+      if (c == '"' || c == '\'') {
+        std::size_t j = i + 1;
+        while (j < active_text.size() && std::isspace(static_cast<unsigned char>(active_text[j]))) ++j;
+        if (j + 1 < active_text.size() && active_text[j] == '.' && active_text[j + 1] == '.') {
+          j += 2;
+        } else if (j < active_text.size() && active_text[j] == ',') {
+          ++j;
+        } else {
+          collapsed.push_back(c);
+          continue;
+        }
+        while (j < active_text.size() && std::isspace(static_cast<unsigned char>(active_text[j]))) ++j;
+        if (j < active_text.size() && (active_text[j] == '"' || active_text[j] == '\'')) {
+          i = j;
+          continue;
+        }
+      }
+      collapsed.push_back(c);
+    }
+    if (collapsed.size() != active_text.size()) {
+      push_endpoints_unique(eps, seen, extract_endpoints_impl(collapsed, deobf_layer, 1));
+    }
+  }
+
+  // Pass C: Numeric byte arrays ({104,116,...} / string.char(104, 116, ...))
+  {
+    std::vector<std::uint8_t> nums;
+    std::size_t i = 0;
+    while (i < text.size()) {
+      unsigned char uc = static_cast<unsigned char>(text[i]);
+      if (std::isdigit(uc)) {
+        std::size_t start = i;
+        std::uint64_t val = 0;
+        bool is_hex = false;
+        if (text[i] == '0' && i + 2 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X')
+            && hex_val(text[i + 2]) >= 0) {
+          is_hex = true;
+          i += 2;
+          while (i < text.size() && hex_val(text[i]) >= 0) {
+            val = (val << 4) | static_cast<unsigned int>(hex_val(text[i]));
+            if (val > 0xFFFFu) break;
+            ++i;
+          }
+        } else {
+          while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+            val = val * 10u + static_cast<unsigned int>(text[i] - '0');
+            if (val > 0xFFFFu) break;
+            ++i;
+          }
+        }
+        // Must look like an integer list element (comma/whitespace/brace/paren around)
+        bool left_ok = (start == 0) || !std::isalnum(static_cast<unsigned char>(text[start - 1]));
+        bool right_ok = (i == text.size()) || (!std::isalnum(static_cast<unsigned char>(text[i])) && text[i] != '.');
+        (void)is_hex;
+        if (left_ok && right_ok && val <= 255u) {
+          std::size_t sep = i;
+          while (sep < text.size() && std::isspace(static_cast<unsigned char>(text[sep]))) ++sep;
+          if (sep < text.size() && text[sep] == ',') {
+            if (nums.size() < 65536) nums.push_back(static_cast<std::uint8_t>(val));
+            i = sep + 1;
+            continue;
+          }
+          if (!nums.empty()) {
+            if (nums.size() < 65536) nums.push_back(static_cast<std::uint8_t>(val));
+            if (nums.size() >= 16) push_blob(std::move(nums));
+            nums.clear();
+            continue;
+          }
+        }
+        if (nums.size() >= 16) push_blob(std::move(nums));
+        nums.clear();
+      } else {
+        if (!std::isspace(uc) && !nums.empty()) {
+          if (nums.size() >= 16) push_blob(std::move(nums));
+          nums.clear();
+        }
+        ++i;
+      }
+    }
+    if (nums.size() >= 16) push_blob(std::move(nums));
+  }
+
+  // Pass D: Run crib-based XOR / Caesar / Rolling-XOR cracker across all candidate byte blobs
+  for (const auto& blob : byte_blobs) {
+    crack_byte_blob_endpoints(blob, deobf_layer, 1, eps, seen);
+  }
+
+  // Pass E: Reversed URL / domain check (string.reverse obfuscation)
+  {
+    std::string lower_act = to_lower(active_text);
+    for (const char* rev_marker : { "drocsid", "skewhbow", "margelet", "//:sptth", "//:ptth", "arukasiwel" }) {
+      std::size_t mlen = std::strlen(rev_marker);
+      for (std::size_t p = lower_act.find(rev_marker); p != std::string::npos; p = lower_act.find(rev_marker, p + mlen)) {
+        std::size_t ws = (p > 256) ? (p - 256) : 0;
+        std::size_t we = std::min(active_text.size(), p + 256);
+        std::string rev(active_text.substr(ws, we - ws));
+        std::reverse(rev.begin(), rev.end());
+        push_endpoints_unique(eps, seen, extract_endpoints_impl(rev, deobf_layer, 1));
+      }
+    }
+  }
+
+  // Pass F: Base64 payload tokens (e.g. aHR0cHM6Ly9kaXNjb3Jk...)
+  {
+    auto is_b64_ch = [](unsigned char c) {
+      return std::isalnum(c) || c == '+' || c == '/' || c == '=' || c == '_' || c == '-';
+    };
+    std::size_t decoded_budget = 128;
+    std::string b64_out;
+    for (std::size_t i = 0; i < active_text.size() && decoded_budget > 0; ) {
+      if (!is_b64_ch(static_cast<unsigned char>(active_text[i]))) { ++i; continue; }
+      std::size_t j = i;
+      while (j < active_text.size() && is_b64_ch(static_cast<unsigned char>(active_text[j]))) ++j;
+      std::size_t tlen = j - i;
+      if (tlen >= 28 && tlen <= 32768) {
+        std::string_view tok = active_text.substr(i, tlen);
+        bool has_prefix_hint = contains_any(tok, {
+            "aHR0c", "ZGlzY29y", "RGlzY29y", "YXBpLnRlb", "L2FwaS93", "d2ViaG9v", "bGV3aXNha3Vy"
+        });
+        if (has_prefix_hint || tlen >= 40) {
+          --decoded_budget;
+          if (decode_base64_token(tok, b64_out) && (mostly_printable_ascii(b64_out)
+              || (b64_out.size() >= 3 && b64_out[0] == 0x1B && b64_out[1] == 'L' && b64_out[2] == 'J'))) {
+            push_endpoints_unique(eps, seen, extract_endpoints_impl(b64_out, deobf_layer, 1));
+          }
+        }
+      }
+      i = j;
+    }
+  }
+
+  // Pass G: Raw binary / compiled LuaJIT bytecode XOR/Caesar fallback (catches XOR-encrypted strings inside .luac)
+  if (eps.empty() && text.size() >= 16) {
+    std::size_t raw_cap = std::min<std::size_t>(text.size(), 262144);
+    std::vector<std::uint8_t> raw_blob(
+        reinterpret_cast<const std::uint8_t*>(text.data()),
+        reinterpret_cast<const std::uint8_t*>(text.data()) + raw_cap);
+    crack_byte_blob_endpoints(raw_blob, deobf_layer, 1, eps, seen, true);
+  }
+}
+
+std::vector<dg_standalone::extracted_endpoint> extract_endpoints_impl(
+    std::string_view raw_text, std::string_view layer, int depth)
+{
+  using dg_standalone::endpoint_kind;
+  using dg_standalone::extracted_endpoint;
   std::vector<extracted_endpoint> eps;
   std::unordered_set<std::string> seen;
   std::string norm_buf;
   std::string_view text = raw_text;
   if (raw_text.find("\\/") != std::string_view::npos || raw_text.find('%') != std::string_view::npos
       || raw_text.find("\\u00") != std::string_view::npos || raw_text.find("\\U00") != std::string_view::npos) {
-    norm_buf = normalize_url_escapes(raw_text.substr(0, std::min<std::size_t>(raw_text.size(), 65536)));
+    norm_buf = normalize_url_escapes(raw_text.substr(0, std::min<std::size_t>(raw_text.size(), kMaxStaticScanBytes)));
     text = norm_buf;
   }
   std::string lower = to_lower(text);
@@ -1069,6 +1526,27 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endp
       i = d;
     }
   }
+
+  if (depth == 0 && eps.empty() && raw_text.size() >= 20) {
+    deobfuscate_and_scan_endpoints(raw_text, layer, eps, seen);
+  }
+  return eps;
+}
+
+std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view raw_text, std::string_view layer)
+{
+  return extract_endpoints_impl(raw_text, layer, 0);
+}
+
+std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints_from_bytes(
+    const std::uint8_t* data, std::size_t len, std::string_view layer)
+{
+  std::vector<extracted_endpoint> eps;
+  if (!data || len < 16) return eps;
+  std::size_t cap = std::min<std::size_t>(len, 65536);
+  std::vector<std::uint8_t> blob(data, data + cap);
+  std::unordered_set<std::string> seen;
+  crack_byte_blob_endpoints(blob, layer, 0, eps, seen);
   return eps;
 }
 
