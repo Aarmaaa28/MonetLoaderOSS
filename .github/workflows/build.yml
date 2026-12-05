@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y ninja-build
@@ -104,7 +104,7 @@ jobs:
           ls -lh "$DG_OUT/libs/${{ matrix.abi }}"
 
       - name: Upload standalone dialogguard-${{ matrix.abi }} artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dialogguard-${{ matrix.abi }}
           path: out-dg/${{ matrix.abi }}
@@ -116,7 +116,7 @@ jobs:
     needs: build
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -129,7 +129,7 @@ jobs:
           find combined-dg -maxdepth 3 -ls
 
       - name: Upload combined standalone dialogguard artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dialogguard-all
           path: combined-dg

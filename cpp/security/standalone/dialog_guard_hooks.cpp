@@ -31,7 +31,7 @@ namespace {
 
 bool hook_ok(monethook::detail::hook_result r)
 {
-  return r == monethook::detail::hook_result::success || r == monethook::detail::hook_result::already_hooked;
+  return r == monethook::detail::hook_result::success;
 }
 
 std::string to_lower(std::string_view s)
@@ -47,6 +47,7 @@ std::atomic<bool> g_luajit_hooked { false };
 std::atomic<bool> g_samp_hooked { false };
 std::atomic<bool> g_native_net_hooked { false };
 std::atomic<bool> g_deferred_builtin { false };
+std::once_flag g_samp_string_compressor_ref_once;
 std::thread g_watcher_thread;
 std::mutex g_watcher_mutex;
 
@@ -58,6 +59,22 @@ bool mark_addr_hooked(std::uintptr_t addr)
   if (addr == 0) return false;
   std::lock_guard<std::mutex> lock(g_hooked_addrs_mutex);
   return g_hooked_addrs.insert(addr).second;
+}
+
+void unmark_addr_hooked(std::uintptr_t addr)
+{
+  if (addr == 0) return;
+  std::lock_guard<std::mutex> lock(g_hooked_addrs_mutex);
+  g_hooked_addrs.erase(addr);
+}
+
+template <typename Hook>
+bool mark_addr_and_apply(std::uintptr_t addr, Hook& hook)
+{
+  if (!mark_addr_hooked(addr)) return false;
+  if (hook_ok(hook.apply()) || hook.applied()) return true;
+  unmark_addr_hooked(addr);
+  return false;
 }
 
 // ------ Dynamic LuaJIT C API (zero DT_NEEDED) ------
@@ -432,14 +449,15 @@ void clear_conn_state(std::uintptr_t key)
 
 bool fast_looks_like_http_reqline(const void* buf, std::size_t len)
 {
-  if (!buf || len < 10) return false;
-  const auto* p = static_cast<const unsigned char*>(buf);
-  return (p[0] == 'P' && p[1] == 'O' && p[2] == 'S' && p[3] == 'T' && p[4] == ' ')
-      || (p[0] == 'G' && p[1] == 'E' && p[2] == 'T' && p[3] == ' ')
-      || (p[0] == 'P' && p[1] == 'U' && p[2] == 'T' && p[3] == ' ')
-      || (p[0] == 'P' && p[1] == 'A' && p[2] == 'T' && p[3] == 'C' && p[4] == 'H')
-      || (p[0] == 'D' && p[1] == 'E' && p[2] == 'L' && p[3] == 'E' && p[4] == 'T')
-      || (p[0] == 'H' && p[1] == 'E' && p[2] == 'A' && p[3] == 'D' && p[4] == ' ');
+  if (!buf || len == 0) return false;
+  const auto* p = static_cast<const char*>(buf);
+  constexpr std::string_view methods[] = { "GET ", "POST ", "PUT ", "PATCH ", "DELETE ", "HEAD " };
+  for (const auto method : methods) {
+    const std::size_t compared = std::min(len, method.size());
+    if (std::memcmp(p, method.data(), compared) == 0)
+      return true;
+  }
+  return false;
 }
 
 bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::size_t len, bool is_tls, std::string_view layer, std::string_view ctx)
@@ -466,6 +484,10 @@ bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::siz
       if (pit == g_pending_http.end()) return false;
       pit->second.append(sv.data(), std::min<std::size_t>(sv.size(), 4096 - std::min<std::size_t>(pit->second.size(), 4096)));
       combined = pit->second;
+      if (!fast_looks_like_http_reqline(combined.data(), combined.size())) {
+        g_pending_http.erase(pit);
+        return false;
+      }
       if (combined.find("\r\n\r\n") != std::string::npos || combined.find("\n\n") != std::string::npos || combined.size() >= 4096) {
         g_pending_http.erase(pit);
       }
@@ -997,43 +1019,55 @@ bool try_hook_luajit()
       g_lua.error = reinterpret_cast<decltype(g_lua.error)>(dlsym(h, "lua_error"));
 
       bool any_load_hooked = false, any_hooked = false;
-      if (g_lua.loadx && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadx))) {
-        o_lua_loadx = { reinterpret_cast<std::uintptr_t>(g_lua.loadx), h_lua_loadx };
-        if (hook_ok(o_lua_loadx.apply())) any_load_hooked = any_hooked = true;
+      if (g_lua.loadx) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.loadx);
+        o_lua_loadx = { addr, h_lua_loadx };
+        if (mark_addr_and_apply(addr, o_lua_loadx)) any_load_hooked = any_hooked = true;
       }
-      if (g_lua.load && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.load))) {
-        o_lua_load = { reinterpret_cast<std::uintptr_t>(g_lua.load), h_lua_load };
-        if (hook_ok(o_lua_load.apply())) any_load_hooked = any_hooked = true;
+      if (g_lua.load) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.load);
+        o_lua_load = { addr, h_lua_load };
+        if (mark_addr_and_apply(addr, o_lua_load)) any_load_hooked = any_hooked = true;
       }
       if (!any_load_hooked) {
-        if (g_lua.loadbufferx && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadbufferx))) {
-          o_luaL_loadbufferx = { reinterpret_cast<std::uintptr_t>(g_lua.loadbufferx), h_luaL_loadbufferx };
-          if (hook_ok(o_luaL_loadbufferx.apply())) any_hooked = true;
-        } else if (g_lua.loadbuffer && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadbuffer))) {
-          o_luaL_loadbuffer = { reinterpret_cast<std::uintptr_t>(g_lua.loadbuffer), h_luaL_loadbuffer };
-          if (hook_ok(o_luaL_loadbuffer.apply())) any_hooked = true;
+        bool buffer_hooked = false;
+        if (g_lua.loadbufferx) {
+          const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.loadbufferx);
+          o_luaL_loadbufferx = { addr, h_luaL_loadbufferx };
+          buffer_hooked = mark_addr_and_apply(addr, o_luaL_loadbufferx);
+          if (buffer_hooked) any_hooked = true;
         }
-        if (g_lua.loadfilex && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadfilex))) {
-          o_luaL_loadfilex = { reinterpret_cast<std::uintptr_t>(g_lua.loadfilex), h_luaL_loadfilex };
-          if (hook_ok(o_luaL_loadfilex.apply())) any_hooked = true;
+        if (!buffer_hooked && g_lua.loadbuffer) {
+          const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.loadbuffer);
+          o_luaL_loadbuffer = { addr, h_luaL_loadbuffer };
+          if (mark_addr_and_apply(addr, o_luaL_loadbuffer)) any_hooked = true;
+        }
+        if (g_lua.loadfilex) {
+          const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.loadfilex);
+          o_luaL_loadfilex = { addr, h_luaL_loadfilex };
+          if (mark_addr_and_apply(addr, o_luaL_loadfilex)) any_hooked = true;
         }
       }
 
-      if (g_lua.pcall && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.pcall))) {
-        o_lua_pcall = { reinterpret_cast<std::uintptr_t>(g_lua.pcall), h_lua_pcall };
-        if (hook_ok(o_lua_pcall.apply())) any_hooked = true;
+      if (g_lua.pcall) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.pcall);
+        o_lua_pcall = { addr, h_lua_pcall };
+        if (mark_addr_and_apply(addr, o_lua_pcall)) any_hooked = true;
       }
-      if (g_lua.resume && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.resume))) {
-        o_lua_resume = { reinterpret_cast<std::uintptr_t>(g_lua.resume), h_lua_resume };
-        if (hook_ok(o_lua_resume.apply())) any_hooked = true;
+      if (g_lua.resume) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.resume);
+        o_lua_resume = { addr, h_lua_resume };
+        if (mark_addr_and_apply(addr, o_lua_resume)) any_hooked = true;
       }
-      if (g_lua.call && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.call))) {
-        o_lua_call = { reinterpret_cast<std::uintptr_t>(g_lua.call), h_lua_call };
-        if (hook_ok(o_lua_call.apply())) any_hooked = true;
+      if (g_lua.call) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.call);
+        o_lua_call = { addr, h_lua_call };
+        if (mark_addr_and_apply(addr, o_lua_call)) any_hooked = true;
       }
-      if (g_lua.close && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.close))) {
-        o_lua_close = { reinterpret_cast<std::uintptr_t>(g_lua.close), h_lua_close };
-        o_lua_close.apply();
+      if (g_lua.close) {
+        const auto addr = reinterpret_cast<std::uintptr_t>(g_lua.close);
+        o_lua_close = { addr, h_lua_close };
+        mark_addr_and_apply(addr, o_lua_close);
       }
 
       if (any_hooked) {
@@ -1087,6 +1121,7 @@ struct ssl_slots {
 };
 
 std::atomic<std::size_t> g_ssl_w_idx { 0 }, g_ssl_c_idx { 0 }, g_ssl_s_idx { 0 }, g_ssl_f_idx { 0 };
+std::mutex g_ssl_hook_mutex;
 
 monethook::hook<ssize_t(int, const void*, size_t, int)> o_send;
 ssize_t h_send(int fd, const void* buf, size_t len, int flags)
@@ -1110,16 +1145,26 @@ void try_hook_native_net()
 
   if (!g_native_net_hooked.load(std::memory_order_acquire)) {
     if (void* h = dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD)) {
-      if (void* p = dlsym(h, "send"); p && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(p))) {
-        o_send = { reinterpret_cast<std::uintptr_t>(p), h_send };
-        o_send.apply();
+      if (!o_send.applied()) {
+        if (void* p = dlsym(h, "send")) {
+          const auto addr = reinterpret_cast<std::uintptr_t>(p);
+          if (mark_addr_hooked(addr)) {
+            o_send = { addr, h_send };
+            if (!hook_ok(o_send.apply())) unmark_addr_hooked(addr);
+          }
+        }
       }
-      if (void* p = dlsym(h, "sendto"); p && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(p))) {
-        o_sendto = { reinterpret_cast<std::uintptr_t>(p), h_sendto };
-        o_sendto.apply();
+      if (!o_sendto.applied()) {
+        if (void* p = dlsym(h, "sendto")) {
+          const auto addr = reinterpret_cast<std::uintptr_t>(p);
+          if (mark_addr_hooked(addr)) {
+            o_sendto = { addr, h_sendto };
+            if (!hook_ok(o_sendto.apply())) unmark_addr_hooked(addr);
+          }
+        }
       }
       dlclose(h);
-      g_native_net_hooked.store(true, std::memory_order_release);
+      g_native_net_hooked.store(o_send.applied() && o_sendto.applied(), std::memory_order_release);
     }
   }
 
@@ -1132,26 +1177,45 @@ void try_hook_native_net()
     if (!h) continue;
 
     auto hook_slot = [](void* sym, auto& counter, auto apply_fn) {
-      if (!sym || !mark_addr_hooked(reinterpret_cast<std::uintptr_t>(sym))) return;
-      std::size_t s = counter.fetch_add(1, std::memory_order_relaxed);
-      if (s == 0) apply_fn(ssl_slots<0>{}, reinterpret_cast<std::uintptr_t>(sym));
-      else if (s == 1) apply_fn(ssl_slots<1>{}, reinterpret_cast<std::uintptr_t>(sym));
-      else if (s == 2) apply_fn(ssl_slots<2>{}, reinterpret_cast<std::uintptr_t>(sym));
-      else if (s == 3) apply_fn(ssl_slots<3>{}, reinterpret_cast<std::uintptr_t>(sym));
+      if (!sym) return;
+      std::lock_guard<std::mutex> slot_lock(g_ssl_hook_mutex);
+      const std::size_t slot = counter.load(std::memory_order_relaxed);
+      if (slot >= 4) return;
+
+      const auto addr = reinterpret_cast<std::uintptr_t>(sym);
+      if (!mark_addr_hooked(addr)) return;
+
+      bool applied = false;
+      if (slot == 0) applied = apply_fn(ssl_slots<0>{}, addr);
+      else if (slot == 1) applied = apply_fn(ssl_slots<1>{}, addr);
+      else if (slot == 2) applied = apply_fn(ssl_slots<2>{}, addr);
+      else if (slot == 3) applied = apply_fn(ssl_slots<3>{}, addr);
+
+      if (applied) counter.store(slot + 1, std::memory_order_relaxed);
+      else unmark_addr_hooked(addr);
     };
 
     hook_slot(dlsym(h, "SSL_write"), g_ssl_w_idx, [&](auto tag, std::uintptr_t a) {
-      using S = decltype(tag); S::o_write = { a, S::h_write }; S::o_write.apply();
+      using S = decltype(tag);
+      S::o_write = { a, S::h_write };
+      if (!hook_ok(S::o_write.apply())) return false;
       dg_standalone::core::log_info("Hooked SSL_write in '%s'", entry.first.c_str());
+      return true;
     });
     hook_slot(dlsym(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
-      using S = decltype(tag); S::o_ctrl = { a, S::h_ctrl }; S::o_ctrl.apply();
+      using S = decltype(tag);
+      S::o_ctrl = { a, S::h_ctrl };
+      return hook_ok(S::o_ctrl.apply());
     });
     hook_slot(dlsym(h, "SSL_set_tlsext_host_name"), g_ssl_s_idx, [](auto tag, std::uintptr_t a) {
-      using S = decltype(tag); S::o_sni = { a, S::h_sni }; S::o_sni.apply();
+      using S = decltype(tag);
+      S::o_sni = { a, S::h_sni };
+      return hook_ok(S::o_sni.apply());
     });
     hook_slot(dlsym(h, "SSL_free"), g_ssl_f_idx, [](auto tag, std::uintptr_t a) {
-      using S = decltype(tag); S::o_free = { a, S::h_free }; S::o_free.apply();
+      using S = decltype(tag);
+      S::o_free = { a, S::h_free };
+      return hook_ok(S::o_free.apply());
     });
     dlclose(h);
   }
@@ -1236,7 +1300,13 @@ void* h_samp_netgame_ctor(char* self, const char* addr, int port, const char* ni
       auto rpc_addr = reinterpret_cast<std::uintptr_t>(rci->vtbl->RPC);
       if (rpc_addr >= g_samp_start && rpc_addr < g_samp_end && mark_addr_hooked(rpc_addr)) {
         o_samp_rci_rpc = { rpc_addr, h_samp_rci_rpc };
-        o_samp_rci_rpc.apply();
+        if (hook_ok(o_samp_rci_rpc.apply())) {
+          dg_standalone::core::set_samp_tracker_active(true);
+          g_samp_hooked.store(true, std::memory_order_release);
+          dg_standalone::core::log_info("Hooked RakClientInterface::RPC at 0x%zx", static_cast<std::size_t>(rpc_addr));
+        } else {
+          unmark_addr_hooked(rpc_addr);
+        }
       }
     }
   }
@@ -1246,7 +1316,7 @@ void* h_samp_netgame_ctor(char* self, const char* addr, int port, const char* ni
 bool try_hook_samp()
 {
   if (g_samp_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_samp_runtime()) return false;
-  RakNet::StringCompressor::AddReference();
+  std::call_once(g_samp_string_compressor_ref_once, [] { RakNet::StringCompressor::AddReference(); });
 
   if (void* aml_h = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) {
     using GetIface = void* (*)(const char*);
@@ -1304,6 +1374,8 @@ bool try_hook_samp()
           dg_standalone::core::set_samp_tracker_active(true);
           g_samp_hooked.store(true, std::memory_order_release);
           dg_standalone::core::log_info("Hooked ReceiveIgnoreRPC in '%s' at 0x%zx", samp_path.c_str(), static_cast<std::size_t>(sr.second));
+        } else {
+          unmark_addr_hooked(sr.second);
         }
       }
     }
@@ -1316,6 +1388,8 @@ bool try_hook_samp()
           dg_standalone::core::set_samp_tracker_active(true);
           g_samp_hooked.store(true, std::memory_order_release);
           dg_standalone::core::log_info("Hooked exported ReceiveIgnoreRPC in '%s'", samp_path.c_str());
+        } else {
+          unmark_addr_hooked(a);
         }
       }
     }
@@ -1331,7 +1405,7 @@ bool try_hook_samp()
       if (mark_addr_hooked(sn.second)) {
         g_rci_offset = rci_off;
         o_samp_netgame_ctor = { sn.second, h_samp_netgame_ctor };
-        o_samp_netgame_ctor.apply();
+        if (!hook_ok(o_samp_netgame_ctor.apply())) unmark_addr_hooked(sn.second);
       }
     }
   }

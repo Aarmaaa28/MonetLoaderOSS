@@ -17,8 +17,12 @@ namespace detail {
     backend_error,
     success
   };
-  void write_code(void* dest, const void* src, std::size_t size);
-  void write_got(void* dest, const void* src, std::size_t size);
+  struct memory_write_result {
+    bool written { false };
+    bool protections_restored { false };
+  };
+  [[nodiscard]] memory_write_result write_code(void* dest, const void* src, std::size_t size);
+  [[nodiscard]] memory_write_result write_got(void* dest, const void* src, std::size_t size, void* previous = nullptr);
   hook_result hook(void* symbol, void* replace, void** trampoline);
   hook_result unhook(void* symbol);
 }
@@ -53,28 +57,16 @@ namespace library_map {
 
   inline bool find(std::uintptr_t addr, std::string* library_name = nullptr, segment* seg = nullptr)
   {
-    bool found = false;
-
-    for (auto& i : get()) {
-      if (i.second.start <= addr && addr <= i.second.end) {
-        if (library_name != nullptr) {
-          *library_name = i.first;
-        }
-        if (seg == nullptr) {
-          found = true;
-          break;
-        }
-        for (auto& j : i.second.segments) {
-          if (j.start <= addr && addr <= j.end) {
-            *seg = j;
-            found = true;
-            break;
-          }
+    for (const auto& [name, library] : get()) {
+      for (const auto& mapped_segment : library.segments) {
+        if (mapped_segment.start <= addr && addr < mapped_segment.end) {
+          if (library_name) *library_name = name;
+          if (seg) *seg = mapped_segment;
+          return true;
         }
       }
     }
-
-    return found;
+    return false;
   }
 
   void snapshot();
@@ -83,9 +75,10 @@ namespace library_map {
 // ------ Memory ------
 
 template <typename T>
-void replace_got(std::uintptr_t address, T* replace)
+[[nodiscard]] bool replace_got(std::uintptr_t address, T* replace)
 {
-  monethook::detail::write_got(reinterpret_cast<void*>(address), &replace, sizeof(replace));
+  const auto result = monethook::detail::write_got(reinterpret_cast<void*>(address), &replace, sizeof(replace));
+  return result.written && result.protections_restored;
 }
 
 class plt_scanner {
@@ -98,9 +91,11 @@ class plt_scanner {
   private:
   unsigned char* lib {};
   std::uintptr_t min_va { static_cast<std::uintptr_t>(-1) };
+  std::uintptr_t max_va {};
+  std::uintptr_t image_size {};
   std::uintptr_t reltype {};
   std::uintptr_t symtab {}, hashtab {}, strtab {}, reltab {}, relatab {}, jmpreltab {}, ghashtab {};
-  std::uintptr_t relsize {}, relasize{}, jmprelsize{}, symcnt {};
+  std::uintptr_t relsize {}, relasize{}, jmprelsize{}, strsize{}, symcnt {};
   bool inited {};
 };
 
@@ -118,8 +113,8 @@ namespace scanner {
     if (lib == monethook::library_map::get().end())
       return { monethook::scanner::result::library_not_found, 0 };
 
-    for (auto& i : lib->second.segments) {
-      if (!i.r)
+    for (const auto& i : lib->second.segments) {
+      if (!i.r || !i.x)
         continue;
 
       auto res = pattern_scan(i.start, i.end, pattern);
@@ -170,6 +165,12 @@ class hook<R(Args...)> {
 
   hook& operator=(hook&& from) noexcept
   {
+    if (this == &from) return *this;
+    if (hooked_) {
+      restore();
+      if (hooked_) return *this;
+    }
+
     hooked_ = from.hooked_;
     address_ = from.address_;
     replace_ = from.replace_;
@@ -193,6 +194,8 @@ class hook<R(Args...)> {
   {
     if (address_ == 0)
       return result::hook_is_dummy;
+    if (replace_ == nullptr)
+      return result::backend_error;
     if (hooked_)
       return result::already_hooked;
 
@@ -273,6 +276,12 @@ class plt_hook<R(Args...)> {
 
   plt_hook& operator=(plt_hook&& from) noexcept
   {
+    if (this == &from) return *this;
+    if (hooked_) {
+      restore();
+      if (hooked_) return *this;
+    }
+
     hooked_ = from.hooked_;
     address_ = from.address_;
     replace_ = from.replace_;
@@ -295,13 +304,21 @@ class plt_hook<R(Args...)> {
   {
     if (address_ == 0)
       return result::hook_is_dummy;
+    if (replace_ == nullptr)
+      return result::backend_error;
     if (hooked_)
       return result::already_hooked;
 
-    std::memcpy(reinterpret_cast<void*>(&trampoline_), reinterpret_cast<void*>(address_), sizeof(std::uintptr_t));
-    monethook::detail::write_got(reinterpret_cast<void*>(address_), reinterpret_cast<void*>(&replace_), sizeof(std::uintptr_t));
+    func_ptr original = nullptr;
+    const auto write = monethook::detail::write_got(reinterpret_cast<void*>(address_), &replace_, sizeof(replace_), &original);
+    if (!write.written)
+      return result::backend_error;
+    if (original == replace_)
+      return write.protections_restored ? result::already_hooked : result::backend_error;
+
+    trampoline_ = original;
     hooked_ = true;
-    return result::success;
+    return write.protections_restored ? result::success : result::backend_error;
   }
 
   result restore()
@@ -309,9 +326,17 @@ class plt_hook<R(Args...)> {
     if (!hooked_)
       return result::not_hooked;
 
-    monethook::detail::write_got(reinterpret_cast<void*>(address_), reinterpret_cast<void*>(&trampoline_), sizeof(std::uintptr_t));
+    func_ptr current = nullptr;
+    std::memcpy(&current, reinterpret_cast<void*>(address_), sizeof(current));
+    if (current != replace_)
+      return result::backend_error;
+
+    const auto write = monethook::detail::write_got(reinterpret_cast<void*>(address_), &trampoline_, sizeof(trampoline_));
+    if (!write.written)
+      return result::backend_error;
+
     hooked_ = false;
-    return result::success;
+    return write.protections_restored ? result::success : result::backend_error;
   }
 
   bool applied()

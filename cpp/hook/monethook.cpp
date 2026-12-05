@@ -6,61 +6,103 @@
 #elif defined(__aarch64__)
 #include "backend64/And64InlineHook.hpp"
 #endif
-#include <dlfcn.h>
+#include <algorithm>
+#include <cstdio>
 #include <elf.h>
 #include <fstream>
+#include <limits>
 #include <link.h>
+#include <sstream>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <sstream>
 
 #ifdef __APPLE__
 extern "C" void sys_icache_invalidate(const void* start, std::size_t len);
 #endif
 
 namespace {
-/**
- * @brief Clears cache at \p start so that new instructions will be executed.
- *
- * @param start Address to clear cache at.
- * @param len Length of fragment at which cache clear is required.
- */
-void clear_cache(void* start, std::size_t len)
+bool find_mapping(std::uintptr_t start, std::uintptr_t end, int& protection)
 {
+  std::ifstream maps { "/proc/self/maps" };
+  std::string line;
+  while (std::getline(maps, line)) {
+    unsigned long long mapped_start = 0, mapped_end = 0;
+    char permissions[5] {};
+    if (std::sscanf(line.c_str(), "%llx-%llx %4s", &mapped_start, &mapped_end, permissions) != 3)
+      continue;
+    if (mapped_start > start || mapped_end < end)
+      continue;
+
+    protection = 0;
+    if (permissions[0] == 'r') protection |= PROT_READ;
+    if (permissions[1] == 'w') protection |= PROT_WRITE;
+    if (permissions[2] == 'x') protection |= PROT_EXEC;
+    return true;
+  }
+  return false;
+}
+
+monethook::detail::memory_write_result write_memory(
+    void* dest, const void* src, std::size_t size, void* previous, bool code)
+{
+  if (!dest || !src || size == 0)
+    return {};
+
+  const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(dest);
+  if (size > std::numeric_limits<std::uintptr_t>::max() - address)
+    return {};
+
+  static const std::size_t page_size = [] {
+    const long value = sysconf(_SC_PAGESIZE);
+    return value > 0 ? static_cast<std::size_t>(value) : 0;
+  }();
+  if (page_size == 0)
+    return {};
+
+  const std::uintptr_t page_start = address - address % page_size;
+  const std::uintptr_t last_byte = address + size - 1;
+  const std::uintptr_t last_page = last_byte - last_byte % page_size;
+  if (page_size > std::numeric_limits<std::uintptr_t>::max() - last_page)
+    return {};
+  const std::uintptr_t page_end = last_page + page_size;
+
+  int original_protection = 0;
+  if (!find_mapping(page_start, page_end, original_protection)
+      || !(original_protection & PROT_READ)
+      || ((original_protection & PROT_EXEC) != 0) != code)
+    return {};
+
+  if (mprotect(reinterpret_cast<void*>(page_start), page_end - page_start,
+          original_protection | PROT_WRITE) != 0)
+    return {};
+
+  if (previous)
+    std::memcpy(previous, dest, size);
+  std::memcpy(dest, src, size);
+
+  if (code) {
 #ifdef __APPLE__
-  sys_icache_invalidate(start, len);
+    sys_icache_invalidate(dest, size);
 #elif defined(__GNUC__)
-  __builtin___clear_cache(reinterpret_cast<char*>(start), reinterpret_cast<char*>(reinterpret_cast<std::uintptr_t>(start) + len));
-#else
-#error "Cannot find clear cache function"
+    __builtin___clear_cache(static_cast<char*>(dest), static_cast<char*>(dest) + size);
 #endif
+  }
+
+  if (mprotect(reinterpret_cast<void*>(page_start), page_end - page_start, original_protection) != 0)
+    return { true, false };
+  return { true, true };
+}
 }
 
-void protect_memory(void* dest, std::size_t size, int prot)
+monethook::detail::memory_write_result monethook::detail::write_code(void* dest, const void* src, std::size_t size)
 {
-  static std::size_t page_size = sysconf(_SC_PAGE_SIZE);
-  static auto page_size_mask = ~static_cast<uintptr_t>(page_size - 1);
-
-  void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dest) & page_size_mask);
-  std::size_t protect_size = (reinterpret_cast<std::uintptr_t>(dest) + size - reinterpret_cast<std::uintptr_t>(start) + page_size - 1) & page_size_mask;
-
-  mprotect(start, protect_size, prot);
-  clear_cache(start, protect_size);
-}
+  return write_memory(dest, src, size, nullptr, true);
 }
 
-void monethook::detail::write_code(void* dest, const void* src, std::size_t size)
+monethook::detail::memory_write_result monethook::detail::write_got(
+    void* dest, const void* src, std::size_t size, void* previous)
 {
-  protect_memory(dest, size, PROT_READ | PROT_WRITE | PROT_EXEC);
-  std::memcpy(dest, src, size);
-  // protect_memory(start, size, PROT_READ | PROT_EXEC);
-}
-
-void monethook::detail::write_got(void* dest, const void* src, std::size_t size)
-{
-  protect_memory(dest, size, PROT_READ | PROT_WRITE);
-  std::memcpy(dest, src, size);
-  // protect_memory(start, size, PROT_READ | PROT_EXEC);
+  return write_memory(dest, src, size, previous, false);
 }
 
 monethook::detail::hook_result monethook::detail::hook(void* symbol, void* replace, void** trampoline)
@@ -91,6 +133,8 @@ monethook::detail::hook_result monethook::detail::hook(void* symbol, void* repla
   }
 
   return hook_result::success;
+#else
+  return hook_result::backend_error;
 #endif
 }
 
@@ -119,6 +163,8 @@ monethook::detail::hook_result monethook::detail::unhook(void* symbol)
   }
 
   return hook_result::success;
+#else
+  return hook_result::backend_error;
 #endif
 }
 
@@ -127,17 +173,20 @@ void monethook::library_map::snapshot()
   auto& map = get();
   map.clear();
   std::ifstream ifs { "/proc/self/maps" };
-  segment seg;
-  char sep, c_r, c_w, c_x, c_s;
-  std::uint16_t temp_1, temp_2;
+  segment seg {};
+  char range_separator = 0, device_separator = 0, c_r = 0, c_w = 0, c_x = 0, c_s = 0;
+  std::uint16_t temp_1 = 0, temp_2 = 0;
   std::string s, path;
   while (std::getline(ifs, s)) {
     std::istringstream iss { s };
-
-    iss >> std::hex >> seg.start >> sep >> seg.end >> c_r >> c_w >> c_x >> c_s >> seg.offset >> temp_1 >> sep >> temp_2 >> std::dec >> seg.inode >> std::ws;
+    if (!(iss >> std::hex >> seg.start >> range_separator >> seg.end
+            >> c_r >> c_w >> c_x >> c_s >> seg.offset >> temp_1 >> device_separator >> temp_2
+            >> std::dec >> seg.inode >> std::ws)
+        || range_separator != '-' || device_separator != ':' || seg.start >= seg.end)
+      continue;
     std::getline(iss, path);
 
-    if (path.length() == 0) {
+    if (path.empty()) {
       continue;
     }
 
@@ -164,105 +213,126 @@ void monethook::library_map::snapshot()
   }
 }
 
-namespace {
-std::uint8_t char_to_hex(const char c)
-{
-  if (c >= '0' && c <= '9')
-    return static_cast<std::uint8_t>(c - '0');
-  else {
-    char lower = c | 0x20; // ASCII hack to convert to lower case
-    return static_cast<std::uint8_t>(lower - 'a' + 10);
-  }
-}
-}
-
 std::pair<monethook::scanner::result, std::uintptr_t> monethook::scanner::pattern_scan(std::uintptr_t start, std::uintptr_t end, std::string_view pattern)
 {
-  struct pattern_scan_byte {
-    bool first_nibble_any;
-    bool second_nibble_any;
-    std::uint8_t byte;
+  struct pattern_byte {
+    std::uint8_t mask;
+    std::uint8_t value;
   };
 
-  if (pattern.size() < 2)
-    return { monethook::scanner::result::match_not_found, 0 };
+  auto not_found = [] {
+    return std::pair { monethook::scanner::result::match_not_found, std::uintptr_t {} };
+  };
+  auto hex_value = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
 
-  std::vector<pattern_scan_byte> bytes {};
+  std::vector<pattern_byte> bytes;
   bytes.reserve((pattern.size() + 2) / 3);
+  pattern_byte current { 0, 0 };
+  bool reading_low_nibble = false;
+  for (char c : pattern) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+      continue;
 
-  int read = 0;
-  pattern_scan_byte current_byte { false, false, 0 };
-  for (char i : pattern) {
-    if (i != ' ' && i != '\t' && i != '\n') {
-      if (read == 0) {
-        if (i == '?') {
-          current_byte.first_nibble_any = true;
-        } else {
-          current_byte.byte |= char_to_hex(i) << 4;
-        }
-      } else {
-        if (i == '?') {
-          current_byte.second_nibble_any = true;
-        } else {
-          current_byte.byte |= char_to_hex(i);
-        }
+    const int nibble = c == '?' ? -1 : hex_value(c);
+    if (c != '?' && nibble < 0)
+      return not_found();
+
+    if (!reading_low_nibble) {
+      if (nibble >= 0) {
+        current.mask |= 0xF0;
+        current.value = static_cast<std::uint8_t>(nibble << 4);
       }
-      ++read;
+      reading_low_nibble = true;
+      continue;
     }
 
-    if (read == 2) {
-      bytes.push_back(current_byte);
-      current_byte.first_nibble_any = current_byte.second_nibble_any = false;
-      current_byte.byte = 0;
-      read = 0;
+    if (nibble >= 0) {
+      current.mask |= 0x0F;
+      current.value |= static_cast<std::uint8_t>(nibble);
+    }
+    bytes.push_back(current);
+    current = { 0, 0 };
+    reading_low_nibble = false;
+  }
+
+  if (reading_low_nibble || bytes.empty() || start >= end || bytes.size() > end - start)
+    return not_found();
+
+  const std::uintptr_t last_candidate = end - bytes.size();
+  std::size_t anchor_index = bytes.size();
+  unsigned anchor_bits = 0;
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    unsigned bits = 0;
+    for (std::uint8_t mask = bytes[i].mask; mask != 0; mask &= static_cast<std::uint8_t>(mask - 1))
+      ++bits;
+    if (bits > anchor_bits) {
+      anchor_index = i;
+      anchor_bits = bits;
     }
   }
 
-  if (bytes.empty())
-    return { monethook::scanner::result::match_not_found, 0 };
+  if (anchor_index == bytes.size())
+    return { monethook::scanner::result::success, start };
 
-  std::size_t j = 0;
-  std::uintptr_t match = 0;
-  bool done = false;
-  for (std::uintptr_t i = start; i < end; ++i) {
-    if (j >= bytes.size()) {
-      done = true;
-      break;
+  auto matches_at = [&](std::uintptr_t candidate) {
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      const auto value = *reinterpret_cast<const std::uint8_t*>(candidate + i);
+      if ((value & bytes[i].mask) != bytes[i].value)
+        return false;
     }
+    return true;
+  };
 
-    unsigned char data = *reinterpret_cast<unsigned char*>(i);
-    pattern_scan_byte byte = bytes[j];
-
-    if ((byte.first_nibble_any && byte.second_nibble_any)
-        || (byte.first_nibble_any && (data & 0x0F) == (byte.byte & 0x0F))
-        || (byte.second_nibble_any && (data & 0xF0) == (byte.byte & 0xF0))
-        || (data == byte.byte)) {
-      if (match == 0) {
-        match = i;
-      }
-      ++j;
-    } else {
-      if (match != 0) {
-        i = match;
-        match = 0;
-      }
-      j = 0;
+  if (bytes[anchor_index].mask == 0xFF) {
+    std::uintptr_t search_address = start + anchor_index;
+    const std::uintptr_t last_anchor = last_candidate + anchor_index;
+    while (search_address <= last_anchor) {
+      const std::size_t search_size = last_anchor - search_address + 1;
+      const auto* found = static_cast<const std::uint8_t*>(
+          std::memchr(reinterpret_cast<const void*>(search_address), bytes[anchor_index].value, search_size));
+      if (!found)
+        break;
+      const auto found_address = reinterpret_cast<std::uintptr_t>(found);
+      const auto candidate = found_address - anchor_index;
+      if (matches_at(candidate))
+        return { monethook::scanner::result::success, candidate };
+      search_address = found_address + 1;
+    }
+  } else {
+    for (std::uintptr_t candidate = start; candidate <= last_candidate; ++candidate) {
+      const auto anchor = *reinterpret_cast<const std::uint8_t*>(candidate + anchor_index);
+      if ((anchor & bytes[anchor_index].mask) == bytes[anchor_index].value && matches_at(candidate))
+        return { monethook::scanner::result::success, candidate };
     }
   }
 
-  return { done ? monethook::scanner::result::success : monethook::scanner::result::match_not_found, match };
+  return not_found();
 }
 
 monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
 {
   lib = reinterpret_cast<unsigned char*>(base);
   ElfW(Dyn)* dyn = nullptr;
+  std::uintptr_t dyn_size = 0;
+  if (!lib || !path || !*path) {
+    inited = false;
+    return;
+  }
 
   // main path: calculate dyn VA by reading headers from ELF file
   std::ifstream ifs { path, std::ios::binary };
   if (ifs.is_open() && ifs) {
-    ElfW(Ehdr) hdr;
+    ElfW(Ehdr) hdr {};
     if (ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))
+        && hdr.e_ident[EI_MAG0] == ELFMAG0 && hdr.e_ident[EI_MAG1] == ELFMAG1
+        && hdr.e_ident[EI_MAG2] == ELFMAG2 && hdr.e_ident[EI_MAG3] == ELFMAG3
+        && hdr.e_ident[EI_CLASS] == (sizeof(ElfW(Ehdr)) == sizeof(Elf64_Ehdr) ? ELFCLASS64 : ELFCLASS32)
+        && hdr.e_phnum != 0
         && ifs.seekg(static_cast<std::ifstream::off_type>(hdr.e_phoff), std::ios::beg)) {
       ElfW(Addr) dyn_va = 0;
 
@@ -274,20 +344,25 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
         }
 
         if (pht.p_type == PT_LOAD) {
-          min_va = std::min<std::uintptr_t>(min_va, pht.p_vaddr);
+          const auto load_start = static_cast<std::uintptr_t>(pht.p_vaddr);
+          const auto load_size = static_cast<std::uintptr_t>(pht.p_memsz);
+          if (load_size <= std::numeric_limits<std::uintptr_t>::max() - load_start) {
+            min_va = std::min(min_va, load_start);
+            max_va = std::max(max_va, load_start + load_size);
+          }
         }
 
         if (pht.p_type != PT_DYNAMIC)
           continue;
         dyn_va = pht.p_vaddr;
+        dyn_size = pht.p_memsz;
       }
 
-      if (dyn_va != 0) {
-        if (min_va == std::numeric_limits<std::uintptr_t>::max()) {
-          min_va = 0;
-        }
+      if (dyn_size >= sizeof(ElfW(Dyn))
+          && min_va != std::numeric_limits<std::uintptr_t>::max() && max_va > min_va
+          && dyn_va >= min_va && dyn_va - min_va <= max_va - min_va
+          && dyn_size <= max_va - dyn_va)
         dyn = reinterpret_cast<ElfW(Dyn)*>(&lib[dyn_va - min_va]);
-      }
     }
   }
   ifs.clear();
@@ -300,24 +375,30 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
     auto* hdr = reinterpret_cast<ElfW(Ehdr)*>(lib);
     if (hdr->e_ident[EI_MAG0] == ELFMAG0 && hdr->e_ident[EI_MAG1] == ELFMAG1
         && hdr->e_ident[EI_MAG2] == ELFMAG2 && hdr->e_ident[EI_MAG3] == ELFMAG3
+        && hdr->e_ident[EI_CLASS] == (sizeof(ElfW(Ehdr)) == sizeof(Elf64_Ehdr) ? ELFCLASS64 : ELFCLASS32)
         && hdr->e_phoff != 0 && hdr->e_phnum != 0) {
       auto* pht = reinterpret_cast<ElfW(Phdr)*>(&lib[hdr->e_phoff]);
       for (std::size_t i = 0; i < hdr->e_phnum; ++i, ++pht) {
         if (pht->p_type == PT_LOAD) {
-          min_va = std::min<std::uintptr_t>(min_va, pht->p_vaddr);
+          const auto load_start = static_cast<std::uintptr_t>(pht->p_vaddr);
+          const auto load_size = static_cast<std::uintptr_t>(pht->p_memsz);
+          if (load_size <= std::numeric_limits<std::uintptr_t>::max() - load_start) {
+            min_va = std::min(min_va, load_start);
+            max_va = std::max(max_va, load_start + load_size);
+          }
         }
 
         if (pht->p_type != PT_DYNAMIC)
           continue;
         dyn_va = pht->p_vaddr;
+        dyn_size = pht->p_memsz;
       }
 
-      if (dyn_va != 0) {
-        if (min_va == std::numeric_limits<std::uintptr_t>::max()) {
-          min_va = 0;
-        }
+      if (dyn_size >= sizeof(ElfW(Dyn))
+          && min_va != std::numeric_limits<std::uintptr_t>::max() && max_va > min_va
+          && dyn_va >= min_va && dyn_va - min_va <= max_va - min_va
+          && dyn_size <= max_va - dyn_va)
         dyn = reinterpret_cast<ElfW(Dyn)*>(&lib[dyn_va - min_va]);
-      }
     }
   }
 
@@ -326,91 +407,168 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
     return;
   }
 
-  for (; dyn->d_tag != DT_NULL; dyn++) {
+  image_size = max_va - min_va;
+  auto pointer_offset = [&](ElfW(Addr) pointer, std::uintptr_t& offset) {
+    const auto value = static_cast<std::uintptr_t>(pointer);
+    if (value >= min_va && value < max_va) {
+      offset = value - min_va;
+      return true;
+    }
+    const auto runtime_base = reinterpret_cast<std::uintptr_t>(lib);
+    if (value >= runtime_base && value - runtime_base < image_size) {
+      offset = value - runtime_base;
+      return true;
+    }
+    return false;
+  };
+
+  bool found_dynamic_terminator = false;
+  const std::size_t dynamic_entries = dyn_size / sizeof(ElfW(Dyn));
+  for (std::size_t i = 0; i < dynamic_entries; ++i, ++dyn) {
+    if (dyn->d_tag == DT_NULL) {
+      found_dynamic_terminator = true;
+      break;
+    }
+
+    std::uintptr_t* pointer_target = nullptr;
     switch (dyn->d_tag) {
-    case DT_SYMTAB: {
-      symtab = dyn->d_un.d_ptr - min_va;
-      break;
+    case DT_SYMTAB: pointer_target = &symtab; break;
+    case DT_HASH: pointer_target = &hashtab; break;
+    case DT_STRTAB: pointer_target = &strtab; break;
+    case DT_REL: pointer_target = &reltab; break;
+    case DT_RELA: pointer_target = &relatab; break;
+    case DT_JMPREL: pointer_target = &jmpreltab; break;
+    case DT_GNU_HASH: pointer_target = &ghashtab; break;
+    case DT_RELSZ: relsize = dyn->d_un.d_val; break;
+    case DT_RELASZ: relasize = dyn->d_un.d_val; break;
+    case DT_STRSZ: strsize = dyn->d_un.d_val; break;
+    case DT_PLTREL: reltype = dyn->d_un.d_val; break;
+    case DT_PLTRELSZ: jmprelsize = dyn->d_un.d_val; break;
+    default: break;
     }
-    case DT_HASH: {
-      hashtab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_STRTAB: {
-      strtab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_REL: {
-      reltab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_RELSZ: {
-      relsize = dyn->d_un.d_val;
-      break;
-    }
-    case DT_RELA: {
-      relatab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_RELASZ: {
-      relasize = dyn->d_un.d_val;
-      break;
-    }
-    case DT_JMPREL: {
-      jmpreltab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_GNU_HASH: {
-      ghashtab = dyn->d_un.d_ptr - min_va;
-      break;
-    }
-    case DT_PLTREL: {
-      reltype = dyn->d_un.d_val;
-      break;
-    }
-    case DT_PLTRELSZ: {
-      jmprelsize = dyn->d_un.d_val;
-      break;
-    }
-    default: {
-      break;
-    }
+
+    if (pointer_target && !pointer_offset(dyn->d_un.d_ptr, *pointer_target)) {
+      inited = false;
+      return;
     }
   }
-
-  if (!symtab || !strtab || !reltype
-      || (reltype == DT_REL && (!reltab || !relsize)) || (reltype == DT_RELA && (!relatab || !relasize))
-      || !jmpreltab || !jmprelsize || (!hashtab && !ghashtab)) {
+  if (!found_dynamic_terminator) {
     inited = false;
     return;
   }
 
+  auto range_fits = [&](std::uintptr_t offset, std::size_t size) {
+    return offset <= image_size && size <= image_size - offset;
+  };
+  auto invalidate = [&] { inited = false; };
+
+  if (!symtab || !strtab || !strsize || !reltype
+      || (reltype == DT_REL && (!reltab || !relsize))
+      || (reltype == DT_RELA && (!relatab || !relasize))
+      || (reltype != DT_REL && reltype != DT_RELA)
+      || !jmpreltab || !jmprelsize || (!hashtab && !ghashtab)
+      || !range_fits(strtab, strsize)) {
+    invalidate();
+    return;
+  }
+
   if (hashtab) {
-    symcnt = reinterpret_cast<ElfW(Word)*>(&lib[hashtab])[1];
-  } else {
-    auto* ghashtab_data = reinterpret_cast<std::uint32_t*>(&lib[ghashtab]);
-    auto* buckets = ghashtab_data + 4 + (ghashtab_data[2] * (sizeof(ElfW(Addr)) / sizeof(std::uint32_t))); // NOLINT
-    auto nbuckets = ghashtab_data[0];
-
-    std::uint32_t last_symbol = 0;
-    for (std::uint32_t i = 0; i < nbuckets; ++i) {
-      std::uint32_t bucket = buckets[i];
-      if (last_symbol <= bucket) {
-        last_symbol = bucket;
-      }
+    if (!range_fits(hashtab, 2 * sizeof(ElfW(Word)))) {
+      invalidate();
+      return;
     }
-
-    if (last_symbol == 0) {
-      inited = false;
+    auto* hash_data = reinterpret_cast<ElfW(Word)*>(&lib[hashtab]);
+    const std::size_t bucket_count = hash_data[0];
+    symcnt = hash_data[1];
+    if (bucket_count > (std::numeric_limits<std::size_t>::max() / sizeof(ElfW(Word))) - 2
+        || symcnt > std::numeric_limits<std::size_t>::max() / sizeof(ElfW(Word)) - bucket_count - 2
+        || !range_fits(hashtab, (2 + bucket_count + symcnt) * sizeof(ElfW(Word)))) {
+      invalidate();
+      return;
+    }
+  } else {
+    if (!range_fits(ghashtab, 4 * sizeof(std::uint32_t))) {
+      invalidate();
+      return;
+    }
+    auto* header = reinterpret_cast<std::uint32_t*>(&lib[ghashtab]);
+    const std::size_t bucket_count = header[0];
+    const std::size_t symbol_offset = header[1];
+    const std::size_t bloom_count = header[2];
+    if (bucket_count == 0 || bloom_count == 0
+        || bloom_count > std::numeric_limits<std::size_t>::max() / sizeof(ElfW(Addr))) {
+      invalidate();
       return;
     }
 
-    last_symbol -= ghashtab_data[1];
-    std::uint32_t* chain = buckets + nbuckets + last_symbol;
-    do {
-      ++last_symbol;
-    } while (!(*chain++ & 1));
-    symcnt = last_symbol;
+    const std::size_t bloom_bytes = bloom_count * sizeof(ElfW(Addr));
+    if (bucket_count > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t)) {
+      invalidate();
+      return;
+    }
+    const std::size_t bucket_bytes = bucket_count * sizeof(std::uint32_t);
+    const std::size_t header_bytes = 4 * sizeof(std::uint32_t);
+    if (header_bytes > image_size - ghashtab || bloom_bytes > image_size - ghashtab - header_bytes
+        || bucket_bytes > image_size - ghashtab - header_bytes - bloom_bytes) {
+      invalidate();
+      return;
+    }
+
+    const std::uintptr_t buckets_offset = ghashtab + header_bytes + bloom_bytes;
+    const std::uintptr_t chains_offset = buckets_offset + bucket_bytes;
+    const std::size_t chain_count = (image_size - chains_offset) / sizeof(std::uint32_t);
+    auto* buckets = reinterpret_cast<std::uint32_t*>(&lib[buckets_offset]);
+    bool has_hashed_symbols = false;
+    std::uint32_t last_symbol = 0;
+    for (std::size_t i = 0; i < bucket_count; ++i) {
+      const std::uint32_t bucket = buckets[i];
+      if (bucket == 0)
+        continue;
+      if (bucket < symbol_offset) {
+        invalidate();
+        return;
+      }
+      has_hashed_symbols = true;
+      last_symbol = std::max(last_symbol, bucket);
+    }
+
+    if (!has_hashed_symbols) {
+      symcnt = symbol_offset;
+    } else {
+      const std::size_t chain_start = static_cast<std::size_t>(last_symbol) - symbol_offset;
+      if (chain_start >= chain_count) {
+        invalidate();
+        return;
+      }
+      auto* chains = reinterpret_cast<std::uint32_t*>(&lib[chains_offset]);
+      bool found_end = false;
+      for (std::size_t i = chain_start; i < chain_count; ++i) {
+        if (chains[i] & 1) {
+          if (i + 1 > std::numeric_limits<std::size_t>::max() - symbol_offset) {
+            invalidate();
+            return;
+          }
+          symcnt = symbol_offset + i + 1;
+          found_end = true;
+          break;
+        }
+      }
+      if (!found_end) {
+        invalidate();
+        return;
+      }
+    }
+  }
+
+  const std::size_t relocation_entry_size = reltype == DT_RELA ? sizeof(ElfW(Rela)) : sizeof(ElfW(Rel));
+  if (symcnt > std::numeric_limits<std::size_t>::max() / sizeof(ElfW(Sym))
+      || !range_fits(symtab, symcnt * sizeof(ElfW(Sym)))
+      || !range_fits(reltab, relsize) || !range_fits(relatab, relasize)
+      || !range_fits(jmpreltab, jmprelsize)
+      || relsize % sizeof(ElfW(Rel)) != 0 || relasize % sizeof(ElfW(Rela)) != 0
+      || jmprelsize % relocation_entry_size != 0) {
+    invalidate();
+    return;
   }
 
   inited = true;
@@ -423,25 +581,40 @@ bool monethook::plt_scanner::ok()
 
 std::uintptr_t monethook::plt_scanner::sym(const char* name)
 {
-  if (!inited) {
+  if (!inited || !name)
     return 0;
-  }
 
   bool found = false;
   std::size_t index = 0;
-  auto* sym = reinterpret_cast<ElfW(Sym)*>(&lib[symtab]);
-  for (std::size_t i = 0; i < symcnt; ++i, ++sym) {
-    const char* symname = reinterpret_cast<char*>(&lib[strtab + sym->st_name]);
-    if (!std::strcmp(symname, name)) {
+  auto* symbols = reinterpret_cast<ElfW(Sym)*>(&lib[symtab]);
+  const char* strings = reinterpret_cast<const char*>(&lib[strtab]);
+  for (std::size_t i = 0; i < symcnt; ++i) {
+    const std::size_t name_offset = symbols[i].st_name;
+    if (name_offset >= strsize)
+      continue;
+    const char* symbol_name = strings + name_offset;
+    const std::size_t remaining = strsize - name_offset;
+    if (!std::memchr(symbol_name, '\0', remaining))
+      continue;
+    if (std::strcmp(symbol_name, name) == 0) {
       found = true;
       index = i;
       break;
     }
   }
 
-  if (!found) {
+  if (!found)
     return 0;
-  }
+
+  auto relocation_slot = [&](ElfW(Addr) virtual_address) -> std::uintptr_t {
+    const auto address = static_cast<std::uintptr_t>(virtual_address);
+    if (address < min_va || address >= max_va)
+      return 0;
+    const auto offset = address - min_va;
+    if (offset > image_size || sizeof(ElfW(Addr)) > image_size - offset)
+      return 0;
+    return reinterpret_cast<std::uintptr_t>(&lib[offset]);
+  };
 
   if (reltype == DT_RELA) {
     auto* rela = reinterpret_cast<ElfW(Rela)*>(&lib[relatab]);
@@ -458,7 +631,8 @@ std::uintptr_t monethook::plt_scanner::sym(const char* name)
 #error "Unknown platform"
 #endif
 
-      return reinterpret_cast<std::uintptr_t>(&lib[rela->r_offset - min_va]);
+      const auto slot = relocation_slot(rela->r_offset);
+      if (slot) return slot;
     }
 
     for (std::size_t i = 0; i < jmprelsize / sizeof(ElfW(Rela)); ++i, ++jmprela) {
@@ -472,7 +646,8 @@ std::uintptr_t monethook::plt_scanner::sym(const char* name)
 #error "Unknown platform"
 #endif
 
-      return reinterpret_cast<std::uintptr_t>(&lib[jmprela->r_offset - min_va]);
+      const auto slot = relocation_slot(jmprela->r_offset);
+      if (slot) return slot;
     }
   } else {
     auto* rel = reinterpret_cast<ElfW(Rel)*>(&lib[reltab]);
@@ -489,7 +664,8 @@ std::uintptr_t monethook::plt_scanner::sym(const char* name)
 #error "Unknown platform"
 #endif
 
-      return reinterpret_cast<std::uintptr_t>(&lib[rel->r_offset - min_va]);
+      const auto slot = relocation_slot(rel->r_offset);
+      if (slot) return slot;
     }
 
     for (std::size_t i = 0; i < jmprelsize / sizeof(ElfW(Rel)); ++i, ++jmprel) {
@@ -503,7 +679,8 @@ std::uintptr_t monethook::plt_scanner::sym(const char* name)
 #error "Unknown platform"
 #endif
 
-      return reinterpret_cast<std::uintptr_t>(&lib[jmprel->r_offset - min_va]);
+      const auto slot = relocation_slot(jmprel->r_offset);
+      if (slot) return slot;
     }
   }
 
