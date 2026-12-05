@@ -38,10 +38,6 @@ struct extracted_endpoint {
 struct inspection_result {
   bool suspicious { false };
   bool is_bytecode { false };
-  bool is_obfuscated { false };
-  bool has_dialog_hook { false };
-  bool has_exfiltration { false };
-  std::string obfuscator_hint {};
   std::string reason {};
   std::string sha256_hex {};
   std::vector<extracted_endpoint> endpoints {};
@@ -116,15 +112,15 @@ bool is_sni_host_trusted(std::string_view sni_host);
 std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
-std::vector<extracted_endpoint> analyze_http_request(std::string_view url, std::string_view method, std::string_view body_or_headers, bool caller_tainted, bool is_tls, std::string_view layer);
-std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer, bool caller_tainted = false);
+std::vector<extracted_endpoint> analyze_http_request(std::string_view url, std::string_view method, std::string_view body_or_headers, bool is_tls, std::string_view layer);
+std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
 inspection_result inspect_file(const std::filesystem::path& path);
 void scan_disk_scripts();
 
 void record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only);
-void record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked, bool notify_alert = false);
+void record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked);
 std::uint64_t blocked_count();
 std::uint64_t redacted_count();
 std::uint64_t scanned_scripts_count();
