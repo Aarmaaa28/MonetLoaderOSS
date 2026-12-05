@@ -490,7 +490,8 @@ dg_standalone::endpoint_kind detect_payload_endpoint_kind(std::string_view text)
 
   if (((l.find("\"embeds\"") != std::string::npos || l.find("\\\"embeds\\\"") != std::string::npos)
        && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"",
-                            "\\\"fields\\\"", "\\\"title\\\"", "\\\"description\\\"" }))
+                            "\"color\"", "\"author\"", "\"timestamp\"", "\"image\"",
+                            "\\\"fields\\\"", "\\\"title\\\"", "\\\"description\\\"", "\\\"color\\\"", "\\\"author\\\"" }))
       || ((l.find("\"username\"") != std::string::npos || l.find("\\\"username\\\"") != std::string::npos)
           && (l.find("\"content\"") != std::string::npos || l.find("\\\"content\\\"") != std::string::npos)
           && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"", "\\\"embeds\\\"" }))
@@ -773,7 +774,6 @@ bool dg_standalone::core::unload_suspicious_scripts() { std::lock_guard<std::mut
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
 bool dg_standalone::core::is_samp_tracker_active() { return g_samp_tracker_active.load(std::memory_order_acquire); }
-std::int16_t dg_standalone::core::get_active_dialog_id() { std::lock_guard<std::mutex> l(g_state_mutex); return g_dialog.active ? g_dialog.active_dialog_id : static_cast<std::int16_t>(-1); }
 
 void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text)
 {
@@ -979,11 +979,12 @@ bool fast_ci_contains(std::string_view hay, std::string_view needle)
 
 bool fast_has_endpoint_hint(std::string_view sv)
 {
-  if (sv.size() < 12) return false;
+  if (sv.size() < 10) return false;
   return fast_ci_contains(sv, "http")
       || fast_ci_contains(sv, "discord")
       || fast_ci_contains(sv, "telegram")
       || fast_ci_contains(sv, "/api/")
+      || fast_ci_contains(sv, "/webhooks/")
       || fast_ci_contains(sv, "lewisakura")
       || fast_ci_contains(sv, "hyra.")
       || fast_ci_contains(sv, "roproxy")
@@ -1215,12 +1216,17 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
         full_url.assign(target);
       } else if (!host.empty()) {
         full_url = std::string(is_tls ? "https://" : "http://") + host + (target.front() == '/' ? "" : "/") + std::string(target);
-      } else if (to_lower(target).rfind("/api/webhooks/", 0) == 0) {
-        full_url = "https://discord.com" + std::string(target);
-      } else if (to_lower(target).rfind("/bot", 0) == 0 && target.find(":AA") != std::string_view::npos) {
-        full_url = "https://api.telegram.org" + std::string(target);
+      } else {
+        std::string low_target = to_lower(target);
+        if (low_target.rfind("/api/webhooks/", 0) == 0) {
+          full_url = "https://discord.com" + std::string(target);
+        } else if (low_target.rfind("/api/v", 0) == 0 && low_target.find("/webhooks/") != std::string::npos) {
+          full_url = "https://discord.com" + std::string(target);
+        } else if (low_target.rfind("/bot", 0) == 0 && target.find(":AA") != std::string_view::npos) {
+          full_url = "https://api.telegram.org" + std::string(target);
+        }
       }
-      body_or_headers = payload.substr(eol + 1);
+      if (!full_url.empty()) body_or_headers = payload.substr(eol + 1);
     }
   }
 
