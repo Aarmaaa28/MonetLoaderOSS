@@ -913,7 +913,7 @@ struct lua_num_parser {
     while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
   }
 
-  bool parse_number(__int128& out)
+  bool parse_number(std::int64_t& out)
   {
     skip_ws();
     if (pos >= s.size()) return false;
@@ -921,25 +921,25 @@ struct lua_num_parser {
     if (pos + 2 <= s.size() && s[pos] == '0' && (s[pos + 1] == 'b' || s[pos + 1] == 'B')) {
       pos += 2;
       if (pos >= s.size() || (s[pos] != '0' && s[pos] != '1')) return false;
-      __int128 v = 0;
+      std::uint64_t v = 0;
       while (pos < s.size() && (s[pos] == '0' || s[pos] == '1')) {
-        v = (v << 1) | (s[pos] - '0');
-        if (v > 0x7fffffffffffffffLL) return false;
+        if (v > (0x7fffffffffffffffULL >> 1)) return false;
+        v = (v << 1) | static_cast<std::uint64_t>(s[pos] - '0');
         ++pos;
       }
-      out = v;
+      out = static_cast<std::int64_t>(v);
       return true;
     }
     if (pos + 2 <= s.size() && s[pos] == '0' && (s[pos + 1] == 'x' || s[pos + 1] == 'X')) {
       pos += 2;
       if (pos >= s.size() || hex_val(s[pos]) < 0) return false;
-      __int128 v = 0;
+      std::uint64_t v = 0;
       while (pos < s.size() && hex_val(s[pos]) >= 0) {
-        v = (v << 4) | hex_val(s[pos]);
-        if (v > 0x7fffffffffffffffLL) return false;
+        if (v > (0x7fffffffffffffffULL >> 4)) return false;
+        v = (v << 4) | static_cast<std::uint64_t>(hex_val(s[pos]));
         ++pos;
       }
-      out = v;
+      out = static_cast<std::int64_t>(v);
       return true;
     }
     if (s[pos] < '0' || s[pos] > '9') return false;
@@ -957,17 +957,17 @@ struct lua_num_parser {
       if (!end || *end != '\0' || dv < -9e15 || dv > 9e15) return false;
       long long lv = static_cast<long long>(dv);
       if (static_cast<double>(lv) != dv) return false;
-      out = lv;
+      out = static_cast<std::int64_t>(lv);
       return true;
     }
     char* end = nullptr;
     long long lv = std::strtoll(tok.c_str(), &end, 10);
     if (!end || *end != '\0') return false;
-    out = lv;
+    out = static_cast<std::int64_t>(lv);
     return true;
   }
 
-  bool parse_primary(__int128& out)
+  bool parse_primary(std::int64_t& out)
   {
     skip_ws();
     if (pos < s.size() && s[pos] == '(') {
@@ -984,7 +984,7 @@ struct lua_num_parser {
     return parse_number(out);
   }
 
-  bool parse_unary(__int128& out)
+  bool parse_unary(std::int64_t& out)
   {
     skip_ws();
     if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
@@ -993,45 +993,50 @@ struct lua_num_parser {
       bool ok = parse_unary(out);
       --depth;
       if (!ok) return false;
-      if (op == '-') out = -out;
+      if (op == '-') {
+        if (out == std::numeric_limits<std::int64_t>::min()) return false;
+        out = -out;
+      }
       return true;
     }
     return parse_primary(out);
   }
 
-  bool parse_term(__int128& out)
+  bool parse_term(std::int64_t& out)
   {
     if (!parse_unary(out)) return false;
     for (;;) {
       skip_ws();
       if (pos >= s.size() || (s[pos] != '*' && s[pos] != '%')) break;
       char op = s[pos++];
-      __int128 rhs = 0;
+      std::int64_t rhs = 0;
       if (!parse_unary(rhs)) return false;
       if (op == '*') {
-        out *= rhs;
+        if (__builtin_mul_overflow(out, rhs, &out)) return false;
       } else {
-        if (rhs == 0) return false;
-        __int128 r = out % rhs;
+        if (rhs == 0 || (out == std::numeric_limits<std::int64_t>::min() && rhs == -1)) return false;
+        std::int64_t r = out % rhs;
         if (r != 0 && ((r < 0) != (rhs < 0))) r += rhs;
         out = r;
       }
-      if (out > 0x7fffffffffffffffLL || out < -0x7fffffffffffffffLL) return false;
     }
     return true;
   }
 
-  bool parse_expr(__int128& out)
+  bool parse_expr(std::int64_t& out)
   {
     if (!parse_term(out)) return false;
     for (;;) {
       skip_ws();
       if (pos >= s.size() || (s[pos] != '+' && s[pos] != '-')) break;
       char op = s[pos++];
-      __int128 rhs = 0;
+      std::int64_t rhs = 0;
       if (!parse_term(rhs)) return false;
-      out = (op == '+') ? (out + rhs) : (out - rhs);
-      if (out > 0x7fffffffffffffffLL || out < -0x7fffffffffffffffLL) return false;
+      if (op == '+') {
+        if (__builtin_add_overflow(out, rhs, &out)) return false;
+      } else {
+        if (__builtin_sub_overflow(out, rhs, &out)) return false;
+      }
     }
     return true;
   }
@@ -1041,7 +1046,7 @@ bool eval_lua_num_expr(std::string_view expr, long long& out)
 {
   if (expr.empty() || expr.size() > 512) return false;
   lua_num_parser p { expr, 0, 0 };
-  __int128 v = 0;
+  std::int64_t v = 0;
   if (!p.parse_expr(v)) return false;
   p.skip_ws();
   if (p.pos != expr.size()) return false;
