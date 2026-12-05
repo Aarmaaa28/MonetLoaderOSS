@@ -8,7 +8,6 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <jni.h>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -16,64 +15,52 @@
 
 namespace {
 
-std::mutex g_init_mutex;
-bool g_aml_bound = false;
-bool g_watcher_started = false;
-std::atomic<bool> g_unloaded { false };
-aml::ModInfo g_mod_info("com.aarmaaa28.dialogguard", "DialogGuard", 2, 0, 0, "Aarmaaa28");
-std::atomic<aml::IAML*> g_aml { nullptr };
+std::atomic<bool> g_started { false };
+aml::ModInfo g_mod_info("net.monetloader.dialogguard", "DialogGuard", 2, 0, 0, "MonetLoaderOSS");
+aml::IAML* g_aml = nullptr;
 
 void toast_via_aml(bool long_duration, const char* msg)
 {
-  if (auto* aml_ptr = g_aml.load(std::memory_order_acquire); aml_ptr && msg) {
-    aml_ptr->ShowToast(long_duration, "%s", msg);
-  }
+  if (g_aml && msg) g_aml->ShowToast(long_duration, "%s", msg);
 }
 
 void start_once()
 {
-  std::lock_guard<std::mutex> lock(g_init_mutex);
-  if (g_unloaded.load(std::memory_order_acquire)) return;
+  if (g_started.exchange(true, std::memory_order_acq_rel)) return;
 
-  if (!g_aml_bound) {
-    using GetInterfaceFn = void* (*)(const char*);
-    auto get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(RTLD_DEFAULT, "GetInterface"));
-    void* aml_handle = nullptr;
-    if (!get_iface && (aml_handle = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) != nullptr) {
-      get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(aml_handle, "GetInterface"));
-    }
-    if (get_iface) {
-      if (auto* aml_ptr = reinterpret_cast<aml::IAML*>(get_iface("AMLInterface"))) {
-        g_aml.store(aml_ptr, std::memory_order_release);
-        const char* dp = aml_ptr->GetAndroidDataPath();
-        const char* dr = aml_ptr->GetAndroidDataRootPath();
-        const char* cp = aml_ptr->GetConfigPath();
-        dg_standalone::core::set_aml_paths(dp ? dp : "", dr ? dr : "", cp ? cp : "");
-        dg_standalone::core::set_toast_callback(toast_via_aml);
-        g_aml_bound = true;
-      }
-    }
-    if (aml_handle) dlclose(aml_handle);
+  using GetInterfaceFn = void* (*)(const char*);
+  auto get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(RTLD_DEFAULT, "GetInterface"));
+  void* aml_handle = nullptr;
+  if (!get_iface && (aml_handle = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) != nullptr) {
+    get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(aml_handle, "GetInterface"));
   }
+  if (get_iface) {
+    g_aml = reinterpret_cast<aml::IAML*>(get_iface("AMLInterface"));
+    if (g_aml) {
+      const char* dp = g_aml->GetAndroidDataPath();
+      const char* dr = g_aml->GetAndroidDataRootPath();
+      const char* cp = g_aml->GetConfigPath();
+      dg_standalone::core::set_aml_paths(dp ? dp : "", dr ? dr : "", cp ? cp : "");
+      dg_standalone::core::set_toast_callback(toast_via_aml);
+    }
+  }
+  if (aml_handle) dlclose(aml_handle);
 
-  if (!g_watcher_started) {
-    g_watcher_started = true;
-    dg_standalone::hooks::start_watcher();
-  }
+  dg_standalone::hooks::start_watcher();
 }
 
 __attribute__((constructor)) void dg_on_so_load()
 {
   std::thread([]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    if (!g_unloaded.load(std::memory_order_acquire)) start_once();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    start_once();
   }).detach();
 }
 
 int api_is_enabled() { return dg_standalone::core::is_enabled() ? 1 : 0; }
 int api_get_mode() { return static_cast<int>(dg_standalone::core::get_mode()); }
 int api_get_action() { return static_cast<int>(dg_standalone::core::get_action()); }
-int api_protect_clientside_api() { return dg_standalone::core::protect_dialog_apis() ? 1 : 0; }
+int api_protect_clientside_api() { return dg_standalone::core::protect_clientside_api() ? 1 : 0; }
 uint64_t api_get_blocked_count() { return dg_standalone::core::blocked_count(); }
 uint64_t api_get_redacted_count() { return dg_standalone::core::redacted_count(); }
 uint64_t api_get_scanned_scripts_count() { return dg_standalone::core::scanned_scripts_count(); }
@@ -106,13 +93,6 @@ int api_get_last_captured_webhook(char* url_out, size_t url_cap)
   return 1;
 }
 
-int api_send_samp_message(uint32_t color_rgb, const char* msg)
-{
-  if (!msg || !*msg) return 0;
-  dg_standalone::hooks::sendSampMessage(msg, color_rgb);
-  return 1;
-}
-
 const DialogGuardAPI g_api {
   sizeof(DialogGuardAPI),
   DIALOG_GUARD_API_VERSION,
@@ -128,30 +108,18 @@ const DialogGuardAPI g_api {
   api_inspect_lua_buffer,
   api_is_active_dialog_protected,
   api_get_captured_webhooks_count,
-  api_get_last_captured_webhook,
-  api_send_samp_message
+  api_get_last_captured_webhook
 };
 
 } // namespace
 
 extern "C" {
 
-DG_EXPORT aml::ModInfo* __GetModInfo();
-DG_EXPORT void OnModPreLoad();
-DG_EXPORT void OnModLoad();
-DG_EXPORT void OnAllModsLoaded();
-DG_EXPORT void OnModUnload();
-DG_EXPORT jint JNI_OnLoad(JavaVM*, void*);
-
 DG_EXPORT aml::ModInfo* __GetModInfo() { return &g_mod_info; }
 DG_EXPORT void OnModPreLoad() { start_once(); }
 DG_EXPORT void OnModLoad() { start_once(); }
 DG_EXPORT void OnAllModsLoaded() { start_once(); }
-DG_EXPORT void OnModUnload()
-{
-  g_unloaded.store(true, std::memory_order_release);
-  dg_standalone::hooks::stop_watcher();
-}
+DG_EXPORT void OnModUnload() { dg_standalone::hooks::stop_watcher(); }
 DG_EXPORT jint JNI_OnLoad(JavaVM*, void*) { start_once(); return JNI_VERSION_1_6; }
 DG_EXPORT const DialogGuardAPI* DialogGuard_GetAPI(void) { return &g_api; }
 

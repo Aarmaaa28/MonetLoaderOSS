@@ -5,7 +5,8 @@ set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
 # ------ Build options ------
 add_compile_options(-ffunction-sections -fdata-sections -fno-rtti -fexceptions
-    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.
+    -Wall -Wshadow -Wno-format-security -Wno-unused-private-field)
 
 if(${ANDROID_ABI} STREQUAL "armeabi-v7a")
     add_compile_options(-mfloat-abi=softfp)
@@ -44,20 +45,8 @@ add_library(dialogguard SHARED
 )
 target_include_directories(dialogguard PRIVATE
     ${PROJECT_SOURCE_DIR}/cpp
-)
-target_include_directories(dialogguard SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/lib
     ${PROJECT_SOURCE_DIR}/lib/lua
-)
-target_compile_options(dialogguard PRIVATE
-    -Wall -Wextra -Wshadow -Wredundant-decls -Wmissing-declarations
-    -Wno-unused-private-field
-)
-set_source_files_properties(
-    lib/raknet/BitStream.cpp
-    lib/raknet/DS_HuffmanEncodingTree.cpp
-    lib/raknet/StringCompressor.cpp
-    PROPERTIES COMPILE_OPTIONS "-w"
 )
 target_link_libraries(dialogguard PRIVATE crypto log dl)
 target_compile_definitions(dialogguard PRIVATE

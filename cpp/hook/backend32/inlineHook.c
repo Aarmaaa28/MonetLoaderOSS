@@ -12,7 +12,6 @@ created time: 2015-11-30
 #include <stdbool.h>
 #include <string.h>
 #include <dirent.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 // #include <asm/ptrace.h>
@@ -71,7 +70,6 @@ struct inlineHookInfo {
 };
 
 static struct inlineHookInfo info = {0};
-static pthread_mutex_t g_hook_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
 static int getAllTids(pid_t exclude_tid, pid_t *tids)
@@ -273,23 +271,18 @@ enum ele7en_status registerInlineHook(uint32_t target_addr, uint32_t new_addr, u
 {
 	struct inlineHookItem *item;
 
-	pthread_mutex_lock(&g_hook_mutex);
-
 #ifdef ARM_INLINE_HOOK_DO_EXECUTABLE_CHECK
 	if (!isExecutableAddr(target_addr) || !isExecutableAddr(new_addr)) {
-		pthread_mutex_unlock(&g_hook_mutex);
 		return ELE7EN_ERROR_NOT_EXECUTABLE;
 	}
 #endif
 
 	item = findInlineHookItem(target_addr);
 	if (item != NULL) {
-		int st = item->status;
-		pthread_mutex_unlock(&g_hook_mutex);
-		if (st == REGISTERED) {
+		if (item->status == REGISTERED) {
 			return ELE7EN_ERROR_ALREADY_REGISTERED;
 		}
-		else if (st == HOOKED) {
+		else if (item->status == HOOKED) {
 			return ELE7EN_ERROR_ALREADY_HOOKED;
 		}
 		else {
@@ -298,10 +291,6 @@ enum ele7en_status registerInlineHook(uint32_t target_addr, uint32_t new_addr, u
 	}
 
 	item = addInlineHookItem();
-	if (item == NULL) {
-		pthread_mutex_unlock(&g_hook_mutex);
-		return ELE7EN_ERROR_UNKNOWN;
-	}
 
 	item->target_addr = target_addr;
 	item->new_addr = new_addr;
@@ -309,25 +298,13 @@ enum ele7en_status registerInlineHook(uint32_t target_addr, uint32_t new_addr, u
 
 	item->length = TEST_BIT0(item->target_addr) ? 12 : 8;
 	item->orig_instructions = malloc(item->length);
-	if (item->orig_instructions == NULL) {
-		--info.size;
-		pthread_mutex_unlock(&g_hook_mutex);
-		return ELE7EN_ERROR_UNKNOWN;
-	}
 	memcpy(item->orig_instructions, (void *) CLEAR_BIT0(item->target_addr), item->length);
 
-	item->trampoline_instructions = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-	if (item->trampoline_instructions == MAP_FAILED) {
-		free(item->orig_instructions);
-		--info.size;
-		pthread_mutex_unlock(&g_hook_mutex);
-		return ELE7EN_ERROR_UNKNOWN;
-	}
+	item->trampoline_instructions = mmap(NULL, PAGE_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
 	relocateInstruction(item->target_addr, item->orig_instructions, item->length, item->trampoline_instructions, item->orig_boundaries, item->trampoline_boundaries, &item->count);
 
 	item->status = REGISTERED;
 
-	pthread_mutex_unlock(&g_hook_mutex);
 	return ELE7EN_OK;
 }
 
@@ -335,19 +312,19 @@ static void doInlineUnHook(struct inlineHookItem *item, int pos)
 {
 	mprotect((void *) PAGE_START(CLEAR_BIT0(item->target_addr)), PAGE_SIZE * 2, PROT_READ | PROT_WRITE | PROT_EXEC);
 	memcpy((void *) CLEAR_BIT0(item->target_addr), item->orig_instructions, item->length);
-	cacheflush(CLEAR_BIT0(item->target_addr), CLEAR_BIT0(item->target_addr) + item->length, 0);
 	mprotect((void *) PAGE_START(CLEAR_BIT0(item->target_addr)), PAGE_SIZE * 2, PROT_READ | PROT_EXEC);
 	munmap(item->trampoline_instructions, PAGE_SIZE);
 	free(item->orig_instructions);
 
 	deleteInlineHookItem(pos);
+
+	cacheflush(CLEAR_BIT0(item->target_addr), CLEAR_BIT0(item->target_addr) + item->length, 0);
 }
 
 enum ele7en_status inlineUnHook(uint32_t target_addr)
 {
 	int i;
 
-	pthread_mutex_lock(&g_hook_mutex);
 	for (i = 0; i < info.size; ++i) {
 		if (info.item[i].target_addr == target_addr && info.item[i].status == HOOKED) {
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
@@ -361,12 +338,10 @@ enum ele7en_status inlineUnHook(uint32_t target_addr)
 			unFreeze(pid);
 #endif
 
-			pthread_mutex_unlock(&g_hook_mutex);
 			return ELE7EN_OK;
 		}
 	}
 
-	pthread_mutex_unlock(&g_hook_mutex);
 	return ELE7EN_ERROR_NOT_HOOKED;
 }
 
@@ -374,7 +349,6 @@ void inlineUnHookAll()
 {
 	int i;
 
-	pthread_mutex_lock(&g_hook_mutex);
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
 	pid_t pid = freeze(NULL, ACTION_DISABLE);
 #endif
@@ -389,7 +363,6 @@ void inlineUnHookAll()
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
 	unFreeze(pid);
 #endif
-	pthread_mutex_unlock(&g_hook_mutex);
 }
 
 static void doInlineHook(struct inlineHookItem *item)
@@ -417,10 +390,11 @@ static void doInlineHook(struct inlineHookItem *item)
 		((uint32_t *) (item->target_addr))[1] = item->new_addr;
 	}
 
-	cacheflush(CLEAR_BIT0(item->target_addr), CLEAR_BIT0(item->target_addr) + item->length, 0);
 	mprotect((void *) PAGE_START(CLEAR_BIT0(item->target_addr)), PAGE_SIZE * 2, PROT_READ | PROT_EXEC);
 
 	item->status = HOOKED;
+	
+	cacheflush(CLEAR_BIT0(item->target_addr), CLEAR_BIT0(item->target_addr) + item->length, 0);
 }
 
 enum ele7en_status inlineHook(uint32_t target_addr)
@@ -428,7 +402,6 @@ enum ele7en_status inlineHook(uint32_t target_addr)
 	int i;
 	struct inlineHookItem *item;
 
-	pthread_mutex_lock(&g_hook_mutex);
 	item = NULL;
 	for (i = 0; i < info.size; ++i) {
 		if (info.item[i].target_addr == target_addr) {
@@ -438,7 +411,6 @@ enum ele7en_status inlineHook(uint32_t target_addr)
 	}
 
 	if (item == NULL) {
-		pthread_mutex_unlock(&g_hook_mutex);
 		return ELE7EN_ERROR_NOT_REGISTERED;
 	}
 
@@ -454,15 +426,12 @@ enum ele7en_status inlineHook(uint32_t target_addr)
 		unFreeze(pid);
 #endif
 
-		pthread_mutex_unlock(&g_hook_mutex);
 		return ELE7EN_OK;
 	}
 	else if (item->status == HOOKED) {
-		pthread_mutex_unlock(&g_hook_mutex);
 		return ELE7EN_ERROR_ALREADY_HOOKED;
 	}
 	else {
-		pthread_mutex_unlock(&g_hook_mutex);
 		return ELE7EN_ERROR_UNKNOWN;
 	}
 }
@@ -471,7 +440,6 @@ void inlineHookAll()
 {
 	int i;
 
-	pthread_mutex_lock(&g_hook_mutex);
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
 	pid_t pid;
 	pid = freeze(NULL, ACTION_ENABLE);
@@ -486,6 +454,5 @@ void inlineHookAll()
 #ifndef ARM_INLINE_HOOK_NO_FREEZE
 	unFreeze(pid);
 #endif
-	pthread_mutex_unlock(&g_hook_mutex);
 }
 #endif

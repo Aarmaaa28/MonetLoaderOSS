@@ -25,7 +25,11 @@ enum class guard_action : int {
 enum class endpoint_kind : int {
   generic_http = 0,
   discord_webhook = 1,
-  telegram_bot_api = 2
+  telegram_bot_api = 2,
+  slack_webhook = 3,
+  teams_webhook = 4,
+  relay_or_tunnel = 5,
+  suspicious_ip_or_panel = 6
 };
 
 struct extracted_endpoint {
@@ -38,6 +42,10 @@ struct extracted_endpoint {
 struct inspection_result {
   bool suspicious { false };
   bool is_bytecode { false };
+  bool is_obfuscated { false };
+  bool has_dialog_hook { false };
+  bool has_exfiltration { false };
+  std::string obfuscator_hint {};
   std::string reason {};
   std::string sha256_hex {};
   std::vector<extracted_endpoint> endpoints {};
@@ -47,20 +55,18 @@ struct guard_config {
   bool enabled { true };
   protection_mode mode { protection_mode::all_server };
   guard_action action { guard_action::block };
-  bool protect_dialog_apis { true };
-  bool notify_in_chat { true };
+  bool protect_clientside_api { true };
   bool notify_toast { true };
-  bool log_events { true };
-  bool scan_on_startup { true };
-  bool block_suspicious_scripts { false };
-  bool unload_suspicious_scripts { true };
+  bool log_blocked_events { true };
+  bool scan_suspicious_scripts { true };
+  bool auto_block_suspicious { false };
   bool quarantine_suspicious_scripts { false };
   bool capture_webhooks { true };
-  bool block_webhooks { true };
-  bool hook_luajit { true };
-  bool hook_samp { true };
-  bool hook_native_network { true };
-  bool protect_before_samp_hook { true };
+  bool block_webhook_exfil { true };
+  bool hook_luajit_runtime { true };
+  bool hook_samp_runtime { true };
+  bool hook_native_net { true };
+  bool fail_closed_when_samp_unhooked { true };
   std::vector<std::string> trusted_scripts {};
   std::vector<std::string> trusted_urls {};
   std::vector<std::string> sensitive_keywords {};
@@ -75,43 +81,47 @@ void set_toast_callback(void (*fn)(bool long_duration, const char* msg));
 void init();
 void reload_config();
 
-__attribute__((format(printf, 1, 2))) void log_info(const char* fmt, ...);
-__attribute__((format(printf, 1, 2))) void log_warn(const char* fmt, ...);
+void log_info(const char* fmt, ...);
+void log_warn(const char* fmt, ...);
+void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
-void queue_samp_message(std::uint32_t color_rgb, std::string_view msg);
-bool pop_samp_message(std::uint32_t& color_rgb_out, std::string& msg_out);
-bool has_pending_samp_messages();
 
 std::filesystem::path get_compat_profile_path();
+std::filesystem::path get_log_path();
+std::filesystem::path get_webhooks_log_path();
+std::filesystem::path get_config_path();
 
 bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
-bool protect_dialog_apis();
+bool protect_clientside_api();
 bool capture_webhooks();
-bool hook_luajit();
-bool hook_samp();
-bool hook_native_network();
-bool block_suspicious_scripts();
-bool unload_suspicious_scripts();
+bool block_webhook_exfil();
+bool fail_closed_when_samp_unhooked();
+bool hook_luajit_runtime();
+bool hook_samp_runtime();
+bool hook_native_net();
+bool auto_block_suspicious();
 
 void set_samp_tracker_active(bool active);
+bool is_samp_tracker_active();
 
 void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text);
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
+void set_dialog_clientside(bool clientside);
 bool should_protect_active_dialog();
-bool is_samp_tracker_active();
 
+std::string compute_sha256_bytes(const void* data, std::size_t len);
+std::string compute_sha256_file(const std::filesystem::path& path);
 bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
+bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 bool is_url_trusted(std::string_view url);
-bool is_sni_host_trusted(std::string_view sni_host);
 
-std::string short_source_name(std::string_view src);
+const char* endpoint_kind_name(endpoint_kind k);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
-std::vector<extracted_endpoint> analyze_http_request(std::string_view url, std::string_view method, std::string_view body_or_headers, bool is_tls, std::string_view layer);
 std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
@@ -127,13 +137,17 @@ std::uint64_t flagged_scripts_count();
 std::uint64_t captured_webhooks_count();
 std::string last_captured_webhook();
 
+void secure_zero(void* ptr, std::size_t len);
+
 } // namespace core
 
 namespace hooks {
 
 void start_watcher();
 void stop_watcher();
-void sendSampMessage(std::string_view msg, std::uint32_t color_rgb = 0xFFAA00u);
+bool is_luajit_hooked();
+bool is_samp_hooked();
+bool is_deferred_to_builtin();
 
 } // namespace hooks
 } // namespace dg_standalone

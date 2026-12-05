@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -46,12 +45,6 @@ namespace library_map {
     std::vector<segment> segments;
   };
 
-  [[nodiscard]] inline std::recursive_mutex& mutex()
-  {
-    static std::recursive_mutex m;
-    return m;
-  }
-
   [[nodiscard]] inline std::unordered_map<std::string, entry>& get()
   {
     static std::unordered_map<std::string, entry> map;
@@ -60,7 +53,6 @@ namespace library_map {
 
   inline bool find(std::uintptr_t addr, std::string* library_name = nullptr, segment* seg = nullptr)
   {
-    std::lock_guard<std::recursive_mutex> lock(mutex());
     bool found = false;
 
     for (auto& i : get()) {
@@ -122,16 +114,11 @@ namespace scanner {
   [[nodiscard]] std::pair<result, std::uintptr_t> pattern_scan(std::uintptr_t start, std::uintptr_t end, std::string_view pattern);
   [[nodiscard]] inline std::pair<result, std::uintptr_t> pattern_scan(const std::string& library, std::string_view pattern)
   {
-    std::vector<monethook::library_map::segment> segments;
-    {
-      std::lock_guard<std::recursive_mutex> lock(monethook::library_map::mutex());
-      auto lib = monethook::library_map::get().find(library);
-      if (lib == monethook::library_map::get().end())
-        return { monethook::scanner::result::library_not_found, 0 };
-      segments = lib->second.segments;
-    }
+    auto lib = monethook::library_map::get().find(library);
+    if (lib == monethook::library_map::get().end())
+      return { monethook::scanner::result::library_not_found, 0 };
 
-    for (auto& i : segments) {
+    for (auto& i : lib->second.segments) {
       if (!i.r)
         continue;
 

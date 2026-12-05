@@ -38,10 +38,7 @@ void clear_cache(void* start, std::size_t len)
 
 void protect_memory(void* dest, std::size_t size, int prot)
 {
-  static std::size_t page_size = []() -> std::size_t {
-    long ps = sysconf(_SC_PAGE_SIZE);
-    return ps > 0 ? static_cast<std::size_t>(ps) : 4096u;
-  }();
+  static std::size_t page_size = sysconf(_SC_PAGE_SIZE);
   static auto page_size_mask = ~static_cast<uintptr_t>(page_size - 1);
 
   void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dest) & page_size_mask);
@@ -56,7 +53,7 @@ void monethook::detail::write_code(void* dest, const void* src, std::size_t size
 {
   protect_memory(dest, size, PROT_READ | PROT_WRITE | PROT_EXEC);
   std::memcpy(dest, src, size);
-  clear_cache(dest, size);
+  // protect_memory(start, size, PROT_READ | PROT_EXEC);
 }
 
 void monethook::detail::write_got(void* dest, const void* src, std::size_t size)
@@ -127,7 +124,6 @@ monethook::detail::hook_result monethook::detail::unhook(void* symbol)
 
 void monethook::library_map::snapshot()
 {
-  std::lock_guard<std::recursive_mutex> lock(mutex());
   auto& map = get();
   map.clear();
   std::ifstream ifs { "/proc/self/maps" };
@@ -202,7 +198,7 @@ std::pair<monethook::scanner::result, std::uintptr_t> monethook::scanner::patter
         if (i == '?') {
           current_byte.first_nibble_any = true;
         } else {
-          current_byte.byte |= static_cast<std::uint8_t>(char_to_hex(i) << 4);
+          current_byte.byte |= char_to_hex(i) << 4;
         }
       } else {
         if (i == '?') {
@@ -272,9 +268,7 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
 
       ElfW(Phdr) pht;
       for (std::size_t i = 0; i < hdr.e_phnum; ++i) {
-        auto ph_off = static_cast<std::ifstream::off_type>(hdr.e_phoff)
-            + static_cast<std::ifstream::off_type>(i * sizeof(pht));
-        if (!ifs.seekg(ph_off, std::ios::beg)
+        if (!ifs.seekg(hdr.e_phoff + static_cast<std::ifstream::off_type>(i) * sizeof(pht), std::ios::beg)
             || !ifs.read(reinterpret_cast<char*>(&pht), sizeof(pht))) {
           break;
         }
