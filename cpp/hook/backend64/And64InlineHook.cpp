@@ -498,9 +498,15 @@ struct BackupData {
 static std::mutex g_insns_pool_mutex;
 static bool g_insns_pool_state[A64_MAX_BACKUPS]{};
 alignas(16384) static uint32_t g_insns_pool[A64_MAX_BACKUPS][A64_MAX_INSTRUCTIONS * 10];
+static uint32_t (*g_active_pool)[A64_MAX_INSTRUCTIONS * 10] = g_insns_pool;
 
 static std::mutex g_backups_mutex;
 static std::unordered_map<void*, BackupData> g_backups;
+
+static inline intptr_t UntagPtr(const void* p)
+{
+    return static_cast<intptr_t>(reinterpret_cast<uintptr_t>(p) & 0x00FFFFFFFFFFFFFFULL);
+}
 
 //-------------------------------------------------------------------------
 
@@ -509,8 +515,16 @@ class A64HookInit
 public:
     A64HookInit()
     {
-        MAKE_RWX(g_insns_pool, sizeof(g_insns_pool));
-        A64_LOGI("insns pool initialized.");
+        if (MAKE_RWX(g_insns_pool, sizeof(g_insns_pool)) != 0) {
+            void* mapped = ::mmap(nullptr, sizeof(g_insns_pool), PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped != MAP_FAILED) {
+                g_active_pool = reinterpret_cast<decltype(g_active_pool)>(mapped);
+                A64_LOGI("insns pool initialized via anonymous mmap.");
+            }
+        } else {
+            A64_LOGI("insns pool initialized.");
+        }
 
         g_backups.reserve(A64_MAX_BACKUPS);
     }
@@ -531,7 +545,7 @@ static uint32_t *AllocateTrampoline(int32_t& trampoline_id)
       if (!g_insns_pool_state[idx]) {
         g_insns_pool_state[idx] = true;
         trampoline_id = idx;
-        uint32_t* trampoline = g_insns_pool[idx];
+        uint32_t* trampoline = g_active_pool[idx];
 
         ++idx;
         return trampoline;
@@ -543,7 +557,7 @@ static uint32_t *AllocateTrampoline(int32_t& trampoline_id)
       if (!g_insns_pool_state[idx]) {
         g_insns_pool_state[idx] = true;
         trampoline_id = idx;
-        uint32_t* trampoline = g_insns_pool[idx];
+        uint32_t* trampoline = g_active_pool[idx];
 
         ++idx;
         return trampoline;
@@ -586,7 +600,7 @@ A64HookError A64HookFunctionV(void* const symbol, void* const replace,
     uint32_t *trampoline = static_cast<uint32_t *>(rwx), *original = static_cast<uint32_t *>(symbol);
 
     static_assert(A64_MAX_INSTRUCTIONS >= 5, "please fix A64_MAX_INSTRUCTIONS!");
-    auto pc_offset = static_cast<int64_t>(TO_INTPTR(replace) - TO_INTPTR(symbol)) >> 2;
+    auto pc_offset = static_cast<int64_t>(UntagPtr(replace) - UntagPtr(symbol)) >> 2;
     if (llabs(pc_offset) >= (mask >> 1)) {
         int32_t count = (reinterpret_cast<uint64_t>(original + 2) & 7u) != 0u ? 5 : 4;
         if (trampoline) {
