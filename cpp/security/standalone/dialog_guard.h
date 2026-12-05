@@ -137,7 +137,7 @@ inspection_result inspect_file(const std::filesystem::path& path);
 void scan_disk_scripts();
 
 void record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only);
-void record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked);
+void record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked, bool notify_alert = false);
 std::uint64_t blocked_count();
 std::uint64_t redacted_count();
 std::uint64_t scanned_scripts_count();

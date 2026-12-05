@@ -246,8 +246,11 @@ std::string resolve_this_script_label(lua_State* L)
   return resolved;
 }
 
+void ensure_coroutine_linked(lua_State* L);
+
 std::string get_state_label(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   std::string cached;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -298,6 +301,18 @@ void link_child_state(lua_State* child, lua_State* parent)
   }
 }
 
+void ensure_coroutine_linked(lua_State* L)
+{
+  lua_State* active = tl_active_lua_state;
+  if (!L || !active || L == active) return;
+  bool known = false;
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    known = (g_effil_parent.count(L) > 0) || (g_guarded_states.count(L) > 0);
+  }
+  if (!known) link_child_state(L, active);
+}
+
 void mark_state_flag(lua_State* L, std::unordered_set<lua_State*>& state_set, std::unordered_set<std::string>& label_set)
 {
   if (!L) return;
@@ -329,6 +344,7 @@ void mark_state_flag(lua_State* L, std::unordered_set<lua_State*>& state_set, st
 bool check_state_flag(lua_State* L, const std::unordered_set<lua_State*>& state_set, const std::unordered_set<std::string>& label_set)
 {
   if (!L) return false;
+  ensure_coroutine_linked(L);
   std::string lbl;
   lua_State* root = L;
   {
@@ -525,6 +541,7 @@ void flush_pending_unload(lua_State* L)
 
 int lua_dg_sampHasDialogRespond(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   mark_state_tainted(L);
   if (dg_standalone::core::should_protect_active_dialog() && dg_standalone::core::protect_dialog_apis()) {
     lua_Integer did = g_lua.gettop(L) >= 1 ? g_lua.tointeger(L, 1) : 0;
@@ -559,6 +576,7 @@ int lua_dg_sampHasDialogRespond(lua_State* L)
 
 int lua_dg_sampSetDialogClientside(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   mark_state_tainted(L);
   if (g_lua.gettop(L) >= 1 && g_lua.toboolean(L, 1) != 0
       && dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
@@ -579,6 +597,7 @@ int lua_dg_sampSetDialogClientside(lua_State* L)
 
 int lua_dg_sampGetCurrentDialogEditboxText(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   mark_state_tainted(L);
   if (dg_standalone::core::protect_dialog_apis() && dg_standalone::core::should_protect_active_dialog()) {
     dg_standalone::core::record_blocked_event(get_state_label(L), 0, false);
@@ -603,6 +622,7 @@ int lua_dg_sampGetCurrentDialogEditboxText(lua_State* L)
 
 int lua_dg_taint_passthrough(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   mark_state_tainted(L);
   int nargs = g_lua.gettop(L);
   if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
@@ -672,6 +692,7 @@ bool call_sanitized_onSendRpc(lua_State* L, int orig_fn_idx, int rpc_id, int nar
 
 int lua_dg_onSendRpc_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_DialogResponse) {
     mark_state_tainted(L);
@@ -704,6 +725,7 @@ int lua_dg_onSendRpc_wrapper(lua_State* L)
 
 int lua_dg_onReceiveRpc_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_ScrShowDialog) {
     if (dg_standalone::core::should_protect_active_dialog() || is_state_obfuscated(L)) {
@@ -848,7 +870,7 @@ void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::st
         const char* ks = g_lua.tolstring(L, key_idx, &klen);
         if (ks && klen > 0) {
           std::string_view ksv(ks, klen);
-          if ((ksv == "data" || ksv == "body" || ksv == "json" || ksv == "params") && method_out.empty()) {
+          if ((ksv == "data" || ksv == "body" || ksv == "json" || ksv == "params" || ksv == "source") && method_out.empty()) {
             method_out = "POST";
           }
           if (g_lua.type(L, val_idx) == LUA_TSTRING) {
@@ -866,6 +888,8 @@ void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::st
           } else if (g_lua.type(L, val_idx) == LUA_TTABLE) {
             append_capped(payload_out, ksv);
             collect_lua_http_arg(L, val_idx, depth + 1, budget, url_out, method_out, payload_out);
+          } else if (g_lua.type(L, val_idx) == LUA_TFUNCTION && ksv == "source") {
+            append_capped(payload_out, "source=<ltn12_closure>");
           }
         }
       } else {
@@ -901,6 +925,7 @@ void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::st
 
 int lua_dg_http_fn_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   bool should_block = false;
   {
@@ -919,8 +944,9 @@ int lua_dg_http_fn_wrapper(lua_State* L)
       std::string label = get_state_label(L);
       for (const auto& ep : eps) {
         bool blk = dg_standalone::core::should_block_endpoint(ep);
+        bool alert = blk || (!dg_standalone::core::is_url_trusted(ep.url) && (tainted || ep.kind != dg_standalone::endpoint_kind::generic_http));
         if (dg_standalone::core::capture_webhooks() || blk) {
-          dg_standalone::core::record_captured_webhook(ep, label, blk);
+          dg_standalone::core::record_captured_webhook(ep, label, blk, alert);
         }
         if (blk) should_block = true;
       }
@@ -956,15 +982,34 @@ int lua_dg_http_fn_wrapper(lua_State* L)
 // Per-connection host & split-buffer HTTP header assembly (handles LuaSocket sendrequestline + sendheaders)
 std::mutex g_conn_mutex;
 std::unordered_map<std::uintptr_t, std::string> g_conn_host;
+std::unordered_map<std::uintptr_t, bool> g_conn_is_tls;
 std::unordered_map<std::uintptr_t, std::string> g_pending_http;
 std::atomic<bool> g_has_pending_http { false };
 
-void set_conn_host(std::uintptr_t key, std::string_view host)
+void set_conn_host(std::uintptr_t key, std::string_view host, int tls_hint = -1)
 {
-  if (!key || host.empty()) return;
+  if (!key) return;
   std::lock_guard<std::mutex> lock(g_conn_mutex);
   if (g_conn_host.size() > 2048) g_conn_host.clear();
-  g_conn_host[key] = std::string(host);
+  if (g_conn_is_tls.size() > 2048) g_conn_is_tls.clear();
+  if (!host.empty()) g_conn_host[key] = std::string(host);
+  if (tls_hint >= 0) g_conn_is_tls[key] = (tls_hint != 0);
+}
+
+std::string get_conn_host(std::uintptr_t key)
+{
+  if (!key) return {};
+  std::lock_guard<std::mutex> lock(g_conn_mutex);
+  if (auto it = g_conn_host.find(key); it != g_conn_host.end()) return it->second;
+  return {};
+}
+
+bool get_conn_is_tls(std::uintptr_t key, bool default_tls)
+{
+  if (!key) return default_tls;
+  std::lock_guard<std::mutex> lock(g_conn_mutex);
+  if (auto it = g_conn_is_tls.find(key); it != g_conn_is_tls.end()) return it->second;
+  return default_tls;
 }
 
 void clear_conn_state(std::uintptr_t key)
@@ -972,20 +1017,27 @@ void clear_conn_state(std::uintptr_t key)
   if (!key) return;
   std::lock_guard<std::mutex> lock(g_conn_mutex);
   g_conn_host.erase(key);
+  g_conn_is_tls.erase(key);
   g_pending_http.erase(key);
   g_has_pending_http.store(!g_pending_http.empty(), std::memory_order_release);
 }
 
 bool fast_looks_like_http_reqline(const void* buf, std::size_t len)
 {
-  if (!buf || len < 10) return false;
-  const auto* p = static_cast<const unsigned char*>(buf);
-  return (p[0] == 'P' && p[1] == 'O' && p[2] == 'S' && p[3] == 'T' && p[4] == ' ')
-      || (p[0] == 'G' && p[1] == 'E' && p[2] == 'T' && p[3] == ' ')
-      || (p[0] == 'P' && p[1] == 'U' && p[2] == 'T' && p[3] == ' ')
-      || (p[0] == 'P' && p[1] == 'A' && p[2] == 'T' && p[3] == 'C' && p[4] == 'H')
-      || (p[0] == 'D' && p[1] == 'E' && p[2] == 'L' && p[3] == 'E' && p[4] == 'T')
-      || (p[0] == 'H' && p[1] == 'E' && p[2] == 'A' && p[3] == 'D' && p[4] == ' ');
+  if (!buf || len < 8) return false;
+  std::string_view sv(static_cast<const char*>(buf), std::min<std::size_t>(len, 64));
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  if (sv.size() < 8) return false;
+  auto match_verb = [&](const char* v, std::size_t vlen) {
+    if (sv.size() <= vlen || sv[vlen] != ' ') return false;
+    for (std::size_t i = 0; i < vlen; ++i) {
+      if (std::toupper(static_cast<unsigned char>(sv[i])) != v[i]) return false;
+    }
+    return true;
+  };
+  return match_verb("POST", 4) || match_verb("GET", 3) || match_verb("PUT", 3)
+      || match_verb("PATCH", 5) || match_verb("DELETE", 6) || match_verb("HEAD", 4)
+      || match_verb("OPTIONS", 7) || match_verb("CONNECT", 7);
 }
 
 bool fast_contains_webhook_or_embed(const void* buf, std::size_t len)
@@ -1011,7 +1063,26 @@ bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::siz
   if (!buf || len == 0) return false;
   bool has_req = fast_looks_like_http_reqline(buf, len);
   bool has_marker = !has_req && fast_contains_webhook_or_embed(buf, len);
-  if (!has_req && !has_marker && (!conn_key || !g_has_pending_http.load(std::memory_order_acquire))) return false;
+  if (!has_req && !has_marker && (!conn_key || !g_has_pending_http.load(std::memory_order_acquire))) {
+    // Also detect raw TCP exfil when an obfuscated/tainted script sends data to a known host
+    if (caller_tainted && conn_key != 0) {
+      std::string host = get_conn_host(conn_key);
+      if (!host.empty()) {
+        std::string_view raw_sv(static_cast<const char*>(buf), std::min<std::size_t>(len, 4096));
+        std::string url = std::string(is_tls ? "https://" : "http://") + host;
+        auto eps = dg_standalone::core::analyze_http_request(url, "POST", raw_sv, true, is_tls, layer);
+        bool block = false;
+        for (const auto& ep : eps) {
+          bool blk = dg_standalone::core::should_block_endpoint(ep);
+          bool alert = blk || !dg_standalone::core::is_url_trusted(ep.url);
+          if (dg_standalone::core::capture_webhooks() || blk) dg_standalone::core::record_captured_webhook(ep, ctx, blk, alert);
+          if (blk) block = true;
+        }
+        return block;
+      }
+    }
+    return false;
+  }
 
   std::string_view sv(static_cast<const char*>(buf), std::min<std::size_t>(len, 16384));
   std::string host;
@@ -1050,7 +1121,8 @@ bool inspect_conn_http_buffer(std::uintptr_t conn_key, const void* buf, std::siz
   bool block = false;
   for (const auto& ep : eps) {
     bool blk = dg_standalone::core::should_block_endpoint(ep);
-    if (dg_standalone::core::capture_webhooks() || blk) dg_standalone::core::record_captured_webhook(ep, ctx, blk);
+    bool alert = blk || (!dg_standalone::core::is_url_trusted(ep.url) && (caller_tainted || ep.kind != dg_standalone::endpoint_kind::generic_http));
+    if (dg_standalone::core::capture_webhooks() || blk) dg_standalone::core::record_captured_webhook(ep, ctx, blk, alert);
     if (blk) block = true;
   }
   return block;
@@ -1061,13 +1133,32 @@ std::uintptr_t lua_obj_key(lua_State* L, int idx)
   return (g_lua.topointer && g_lua.gettop(L) >= idx) ? reinterpret_cast<std::uintptr_t>(g_lua.topointer(L, idx)) : 0;
 }
 
+void patch_socket_metatables(lua_State* L);
+
 int lua_dg_sock_connect_sni_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
+  std::uintptr_t key = lua_obj_key(L, 1);
   if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
     size_t len = 0;
     const char* host = g_lua.tolstring(L, 2, &len);
-    if (host && len > 0) set_conn_host(lua_obj_key(L, 1), std::string_view(host, len));
+    if (host && len > 0) {
+      int tls_hint = -1;
+      if (nargs == 2) {
+        // sni(conn, host) has 2 args; connect(conn, host, port) has >= 3 args
+        tls_hint = 1;
+      } else if (nargs >= 3) {
+        if (g_lua.type(L, 3) == LUA_TNUMBER && g_lua.tointeger(L, 3) == 443) {
+          tls_hint = 1;
+        } else if (g_lua.type(L, 3) == LUA_TSTRING) {
+          size_t plen = 0;
+          const char* ps = g_lua.tolstring(L, 3, &plen);
+          if (ps && plen == 3 && std::memcmp(ps, "443", 3) == 0) tls_hint = 1;
+        }
+      }
+      set_conn_host(key, std::string_view(host, len), tls_hint);
+    }
   }
   if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -1079,17 +1170,23 @@ int lua_dg_sock_connect_sni_wrapper(lua_State* L)
     g_lua.pushstring(L, "connect/sni failed");
     return 2;
   }
-  return g_lua.gettop(L) - nargs;
+  int nres = g_lua.gettop(L) - nargs;
+  patch_socket_metatables(L);
+  g_lua.settop(L, nargs + nres);
+  return nres;
 }
 
 int lua_dg_sock_send_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
     size_t len = 0;
     const char* data = g_lua.tolstring(L, 2, &len);
     bool tainted = is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L);
-    if (data && inspect_conn_http_buffer(lua_obj_key(L, 1), data, len, true, "lua_sock_send", get_state_label(L), tainted)) {
+    std::uintptr_t key = lua_obj_key(L, 1);
+    bool is_tls = get_conn_is_tls(key, false);
+    if (data && inspect_conn_http_buffer(key, data, len, is_tls, "lua_sock_send", get_state_label(L), tainted)) {
       try_unload_script(L);
       flush_pending_samp_messages(L);
       g_lua.pushnil(L);
@@ -1151,12 +1248,27 @@ void patch_socket_metatables(lua_State* L)
 
 int lua_dg_sock_factory_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   std::string host;
+  int tls_hint = -1;
   if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
     size_t hlen = 0;
     const char* hs = g_lua.tolstring(L, 1, &hlen);
     if (hs && hlen > 0) host.assign(hs, hlen);
+    if (nargs >= 2) {
+      if (g_lua.type(L, 2) == LUA_TNUMBER && g_lua.tointeger(L, 2) == 443) tls_hint = 1;
+      else if (g_lua.type(L, 2) == LUA_TSTRING) {
+        size_t plen = 0;
+        const char* ps = g_lua.tolstring(L, 2, &plen);
+        if (ps && plen == 3 && std::memcmp(ps, "443", 3) == 0) tls_hint = 1;
+      }
+    }
+  } else if (nargs >= 1) {
+    // ssl.wrap(sock, params) passes the underlying tcp{client} userdata as arg 1
+    std::uintptr_t src_key = lua_obj_key(L, 1);
+    host = get_conn_host(src_key);
+    tls_hint = 1;
   }
   if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -1168,11 +1280,24 @@ int lua_dg_sock_factory_wrapper(lua_State* L)
   }
   int nres = g_lua.gettop(L) - nargs;
   if (nres >= 1) {
-    if (!host.empty()) set_conn_host(lua_obj_key(L, nargs + 1), host);
+    std::uintptr_t res_key = lua_obj_key(L, nargs + 1);
     if (g_lua.getmetatable(L, nargs + 1) != 0) {
+      if (tls_hint < 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+        g_lua.getfield(L, -1, "__index");
+        if (g_lua.type(L, -1) == LUA_TTABLE) {
+          g_lua.getfield(L, -1, "sni");
+          if (g_lua.type(L, -1) == LUA_TFUNCTION) tls_hint = 1;
+          g_lua.settop(L, nargs + nres + 1);
+        } else {
+          g_lua.settop(L, nargs + nres + 1);
+        }
+      }
       wrap_socket_metatable(L, -1);
       g_lua.settop(L, nargs + nres);
     }
+    if (!host.empty() || tls_hint >= 0) set_conn_host(res_key, host, tls_hint);
+    patch_socket_metatables(L);
+    g_lua.settop(L, nargs + nres);
   }
   return nres;
 }
@@ -1206,8 +1331,108 @@ void wrap_http_module_table(lua_State* L, int tbl_idx)
   }
 }
 
+std::string resolve_chunk_label(const char* chunkname, const char* buff, size_t sz);
+bool check_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_view label, dg_standalone::inspection_result& res_out);
+
+int lua_dg_load_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* s = g_lua.tolstring(L, 1, &len);
+    const char* cname = nullptr;
+    if (nargs >= 2 && g_lua.type(L, 2) == LUA_TSTRING) {
+      size_t clen = 0;
+      cname = g_lua.tolstring(L, 2, &clen);
+    }
+    std::string label = resolve_chunk_label(cname, s, len);
+    if (dg_standalone::core::is_lib_path(label)) label = get_state_label(L);
+    else if (is_generic_state_label(label)) {
+      std::string parent_lbl = get_state_label(L);
+      if (!is_generic_state_label(parent_lbl)) label = parent_lbl;
+    }
+    mark_state_tainted(L);
+    mark_state_obfuscated(L);
+    dg_standalone::inspection_result res;
+    if (!check_runtime_chunk(L, s, len, label, res)) {
+      int err_idx = g_lua.gettop(L);
+      g_lua.pushnil(L);
+      g_lua.pushvalue(L, err_idx);
+      return 2;
+    }
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    size_t elen = 0;
+    const char* err = g_lua.tolstring(L, -1, &elen);
+    g_lua.pushlstring(L, err ? err : "load failed", err ? elen : 11);
+    int err_idx = g_lua.gettop(L);
+    g_lua.pushnil(L);
+    g_lua.pushvalue(L, err_idx);
+    return 2;
+  }
+  return g_lua.gettop(L) - nargs;
+}
+
+int lua_dg_exec_wrapper(lua_State* L)
+{
+  ensure_coroutine_linked(L);
+  int nargs = g_lua.gettop(L);
+  bool should_block = false;
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* cmd = g_lua.tolstring(L, 1, &len);
+    if (cmd && len > 0) {
+      std::string_view cmd_sv(cmd, len);
+      std::string low = to_lower(cmd_sv);
+      bool has_net_cmd = (low.find("curl") != std::string::npos || low.find("wget") != std::string::npos
+          || low.find("http://") != std::string::npos || low.find("https://") != std::string::npos
+          || low.find("webhook") != std::string::npos || low.find("api.telegram.org") != std::string::npos);
+      if (has_net_cmd) {
+        bool tainted = is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L);
+        std::string label = get_state_label(L);
+        auto eps = dg_standalone::core::extract_endpoints(cmd_sv, "lua_shell");
+        if (eps.empty()) {
+          eps.push_back({ tainted ? dg_standalone::endpoint_kind::relay_or_tunnel : dg_standalone::endpoint_kind::generic_http,
+              std::string("shell://") + std::string(cmd_sv.substr(0, std::min<std::size_t>(cmd_sv.size(), 256))),
+              "shell_network_cmd", "lua_shell" });
+        }
+        for (const auto& ep : eps) {
+          bool blk = dg_standalone::core::should_block_endpoint(ep);
+          if (dg_standalone::core::capture_webhooks() || blk) {
+            dg_standalone::core::record_captured_webhook(ep, label, blk, true);
+          }
+          if (blk) should_block = true;
+        }
+      }
+    }
+  }
+  if (should_block) {
+    try_unload_script(L);
+    flush_pending_samp_messages(L);
+    g_lua.pushnil(L);
+    g_lua.pushstring(L, "[DialogGuard] Blocked suspicious shell network command");
+    return 2;
+  }
+  if (g_lua.checkstack) g_lua.checkstack(L, nargs + 4);
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    g_lua.pushnil(L);
+    return 1;
+  }
+  return g_lua.gettop(L) - nargs;
+}
+
 int lua_dg_require_wrapper(lua_State* L)
 {
+  ensure_coroutine_linked(L);
   int nargs = g_lua.gettop(L);
   bool may_be_http_mod = false;
   {
@@ -1332,8 +1557,30 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
       };
 
       wrap_global("require", lua_dg_require_wrapper);
+      wrap_global("load", lua_dg_load_wrapper);
+      wrap_global("loadstring", lua_dg_load_wrapper);
       wrap_global("asyncHttpRequest", lua_dg_http_fn_wrapper);
       wrap_global("downloadUrlToFile", lua_dg_http_fn_wrapper);
+
+      auto wrap_sub_fn = [&](const char* tbl_name, const char* fn_name, lua_CFunction wrapper) {
+        g_lua.getfield(L, LUA_GLOBALSINDEX, tbl_name);
+        if (g_lua.type(L, -1) == LUA_TTABLE) {
+          g_lua.getfield(L, -1, fn_name);
+          if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != wrapper)) {
+            g_lua.pushcclosure(L, wrapper, 1);
+            g_lua.setfield(L, -2, fn_name);
+          }
+        }
+        g_lua.settop(L, saved_top);
+      };
+      wrap_sub_fn("os", "execute", lua_dg_exec_wrapper);
+      wrap_sub_fn("io", "popen", lua_dg_exec_wrapper);
+
+      for (const char* gmod : { "requests", "http", "https", "socket", "ssl" }) {
+        g_lua.getfield(L, LUA_GLOBALSINDEX, gmod);
+        if (g_lua.type(L, -1) == LUA_TTABLE) wrap_http_module_table(L, -1);
+        g_lua.settop(L, saved_top);
+      }
 
       g_lua.getfield(L, LUA_GLOBALSINDEX, "package");
       if (g_lua.type(L, -1) == LUA_TTABLE) {
@@ -1803,7 +2050,8 @@ bool try_hook_luajit()
       if (g_lua.l_newstate && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.l_newstate))) {
         o_luaL_newstate = { reinterpret_cast<std::uintptr_t>(g_lua.l_newstate), h_luaL_newstate };
         o_luaL_newstate.apply();
-      } else if (g_lua.newstate && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.newstate))) {
+      }
+      if (g_lua.newstate && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.newstate))) {
         o_lua_newstate = { reinterpret_cast<std::uintptr_t>(g_lua.newstate), h_lua_newstate };
         o_lua_newstate.apply();
       }
@@ -1911,6 +2159,33 @@ ssize_t h_sendto(int fd, const void* buf, size_t len, int flags, const struct so
   return o_sendto(fd, buf, len, flags, dest, alen);
 }
 
+monethook::hook<ssize_t(int, const struct msghdr*, int)> o_sendmsg;
+ssize_t h_sendmsg(int fd, const struct msghdr* msg, int flags)
+{
+  if (msg && msg->msg_iov && msg->msg_iovlen > 0) {
+    std::string flat;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(msg->msg_iovlen) && flat.size() < 16384; ++i) {
+      const auto& iov = msg->msg_iov[i];
+      if (iov.iov_base && iov.iov_len > 0) {
+        std::size_t take = std::min<std::size_t>(iov.iov_len, 16384 - flat.size());
+        flat.append(static_cast<const char*>(iov.iov_base), take);
+      }
+    }
+    if (!flat.empty()) {
+      std::uintptr_t key = (fd >= 0) ? (static_cast<std::uintptr_t>(fd) + 1u) : 0;
+      lua_State* L = tl_active_lua_state;
+      bool tainted = L && (is_state_tainted(L) || is_state_obfuscated(L) || is_state_suspicious(L));
+      std::string ctx = L ? get_state_label(L) : std::string("sendmsg");
+      if (inspect_conn_http_buffer(key, flat.data(), flat.size(), false, "runtime_http", ctx, tainted)) {
+        if (L) { try_unload_script(L); flush_pending_samp_messages(L); }
+        errno = EACCES;
+        return -1;
+      }
+    }
+  }
+  return o_sendmsg(fd, msg, flags);
+}
+
 struct curl_req_state {
   std::string url {};
   std::string method {};
@@ -1951,7 +2226,8 @@ bool inspect_curl_handle(void* curl)
   bool block = false;
   for (const auto& ep : eps) {
     bool blk = dg_standalone::core::should_block_endpoint(ep);
-    if (dg_standalone::core::capture_webhooks() || blk) dg_standalone::core::record_captured_webhook(ep, ctx, blk);
+    bool alert = blk || (!dg_standalone::core::is_url_trusted(ep.url) && (tainted || ep.kind != dg_standalone::endpoint_kind::generic_http));
+    if (dg_standalone::core::capture_webhooks() || blk) dg_standalone::core::record_captured_webhook(ep, ctx, blk, alert);
     if (blk) block = true;
   }
   if (block && L) {
@@ -2065,6 +2341,10 @@ void try_hook_native_net()
       if (void* p = dlsym(h, "sendto"); p && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(p))) {
         o_sendto = { reinterpret_cast<std::uintptr_t>(p), h_sendto };
         o_sendto.apply();
+      }
+      if (void* p = dlsym(h, "sendmsg"); p && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(p))) {
+        o_sendmsg = { reinterpret_cast<std::uintptr_t>(p), h_sendmsg };
+        o_sendmsg.apply();
       }
       dlclose(h);
       g_native_net_hooked.store(true, std::memory_order_release);
