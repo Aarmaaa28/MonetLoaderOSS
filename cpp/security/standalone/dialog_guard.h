@@ -75,8 +75,8 @@ void set_toast_callback(void (*fn)(bool long_duration, const char* msg));
 void init();
 void reload_config();
 
-void log_info(const char* fmt, ...);
-void log_warn(const char* fmt, ...);
+__attribute__((format(printf, 1, 2))) void log_info(const char* fmt, ...);
+__attribute__((format(printf, 1, 2))) void log_warn(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 void queue_samp_message(std::uint32_t color_rgb, std::string_view msg);
 bool pop_samp_message(std::uint32_t& color_rgb_out, std::string& msg_out);

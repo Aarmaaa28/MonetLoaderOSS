@@ -28,11 +28,9 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -50,7 +48,7 @@ std::string to_lower(std::string_view s)
 {
   std::string out;
   out.reserve(s.size());
-  for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+  for (char raw : s) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw))));
   return out;
 }
 
@@ -1335,23 +1333,18 @@ std::mutex g_tracked_fd_overflow_mutex;
 std::unordered_set<int> g_tracked_fd_overflow;
 std::atomic<bool> g_has_overflow_tracked_fds { false };
 
-void mark_fd_tracked(int fd, bool tracked)
+void mark_fd_tracked(int fd)
 {
   if (fd < 0) return;
   if (static_cast<std::size_t>(fd) < kTrackedFdCap) {
     std::size_t word = static_cast<std::size_t>(fd) >> 6;
     std::uint64_t bit = std::uint64_t { 1 } << (static_cast<std::size_t>(fd) & 63u);
-    if (tracked) g_tracked_sock_fds[word].fetch_or(bit, std::memory_order_release);
-    else g_tracked_sock_fds[word].fetch_and(~bit, std::memory_order_release);
+    g_tracked_sock_fds[word].fetch_or(bit, std::memory_order_release);
     return;
   }
   std::lock_guard<std::mutex> lock(g_tracked_fd_overflow_mutex);
-  if (tracked) {
-    if (g_tracked_fd_overflow.size() > 4096) g_tracked_fd_overflow.clear();
-    g_tracked_fd_overflow.insert(fd);
-  } else {
-    g_tracked_fd_overflow.erase(fd);
-  }
+  if (g_tracked_fd_overflow.size() > 4096) g_tracked_fd_overflow.clear();
+  g_tracked_fd_overflow.insert(fd);
   g_has_overflow_tracked_fds.store(!g_tracked_fd_overflow.empty(), std::memory_order_release);
 }
 
@@ -1748,7 +1741,7 @@ int lua_dg_sock_setfd_wrapper(lua_State* L)
   if (nargs >= 2 && g_lua.type(L, 2) == LUA_TNUMBER) {
     int fd = static_cast<int>(g_lua.tointeger(L, 2));
     if (fd >= 0) {
-      mark_fd_tracked(fd, true);
+      mark_fd_tracked(fd);
       std::uintptr_t key = lua_obj_key(L, 1);
       if (key != 0) {
         std::string host = get_conn_host(key);
@@ -1871,7 +1864,7 @@ int hooked_native_luasec_setfd(lua_State* L)
     if (nargs >= 2 && g_lua.type(L, 2) == LUA_TNUMBER) {
       int fd = static_cast<int>(g_lua.tointeger(L, 2));
       if (fd >= 0) {
-        mark_fd_tracked(fd, true);
+        mark_fd_tracked(fd);
         std::uintptr_t key = lua_obj_key(L, 1);
         if (key != 0) {
           std::string host = get_conn_host(key);
@@ -2483,8 +2476,6 @@ int lua_dg_coroutine_resume_wrapper(lua_State* L)
   }
   return g_lua.gettop(L) - nargs;
 }
-
-void try_hook_native_net();
 
 int lua_dg_exec_wrapper(lua_State* L)
 {
@@ -3611,7 +3602,7 @@ struct ssl_slots {
   static int h_set_fd(void* ssl, int fd)
   {
     if (fd >= 0) {
-      mark_fd_tracked(fd, true);
+      mark_fd_tracked(fd);
       std::uintptr_t ssl_key = reinterpret_cast<std::uintptr_t>(ssl);
       std::uintptr_t fd_key = static_cast<std::uintptr_t>(fd) + 1u;
       std::string host = get_conn_host(ssl_key);
@@ -4064,7 +4055,7 @@ int h_connect(int fd, const struct sockaddr* addr, socklen_t addrlen)
       std::uintptr_t key = static_cast<std::uintptr_t>(fd) + 1u;
       clear_conn_state(key);
       set_conn_host(key, host, port == 443 ? 1 : -1);
-      mark_fd_tracked(fd, true);
+      mark_fd_tracked(fd);
       if (active_lua) {
         set_conn_lua_attr(key, ctx);
       }
@@ -4273,7 +4264,10 @@ bool h_samp_rci_rpc(RakClientInterface* self, int* uniqueID, RakNet::BitStream* 
 RakNet::Packet* create_samp_packet(const RakNet::BitStream* bs)
 {
   if (!bs) return nullptr;
-  const std::size_t bytes = bs->GetNumberOfBytesUsed();
+  const int raw_bytes = bs->GetNumberOfBytesUsed();
+  const int raw_bits = bs->GetNumberOfBitsUsed();
+  if (raw_bytes < 0 || raw_bits < 0) return nullptr;
+  const std::size_t bytes = static_cast<std::size_t>(raw_bytes);
   auto* pkt = static_cast<RakNet::Packet*>(std::malloc(sizeof(RakNet::Packet) + bytes));
   if (!pkt) return nullptr;
   pkt->data = reinterpret_cast<unsigned char*>(pkt) + sizeof(RakNet::Packet);
@@ -4281,7 +4275,7 @@ RakNet::Packet* create_samp_packet(const RakNet::BitStream* bs)
   pkt->length = static_cast<unsigned int>(bytes);
   pkt->playerId = RakNet::UNASSIGNED_PLAYER_ID;
   pkt->playerIndex = RakNet::UNASSIGNED_PLAYER_INDEX;
-  pkt->bitSize = bs->GetNumberOfBitsUsed();
+  pkt->bitSize = static_cast<unsigned int>(raw_bits);
   pkt->deleteData = false;
   return pkt;
 }
@@ -4293,7 +4287,8 @@ RakNet::Packet* create_samp_rpc_packet(std::uint8_t rpc_id, RakNet::BitStream* b
   target.Write(rpc_id);
   if (bs != nullptr) {
     bs->SetReadOffset(0);
-    target.WriteCompressed<std::uint32_t>(bs->GetNumberOfBitsUsed());
+    const int raw_bits = bs->GetNumberOfBitsUsed();
+    target.WriteCompressed<std::uint32_t>(raw_bits > 0 ? static_cast<std::uint32_t>(raw_bits) : 0u);
     target.Write(bs);
   } else {
     target.WriteCompressed<std::uint32_t>(0);
@@ -4315,7 +4310,7 @@ RakNet::Packet* h_samp_receiveignorerpc(void* self)
       std::uint32_t len = static_cast<std::uint32_t>(std::min<std::size_t>(msg.size(), 144));
       rpc_bs.Write(rgba);
       rpc_bs.Write(len);
-      if (len > 0) rpc_bs.Write(msg.data(), len);
+      if (len > 0) rpc_bs.Write(msg.data(), static_cast<int>(len));
       if (RakNet::Packet* emu = create_samp_rpc_packet(RakNet::RPC_ScrClientMessage, &rpc_bs)) {
         return emu;
       }
@@ -4324,13 +4319,13 @@ RakNet::Packet* h_samp_receiveignorerpc(void* self)
 
   RakNet::Packet* pkt = o_samp_receiveignorerpc(self);
   if (pkt && pkt->data && pkt->length > 2) {
-    std::size_t skip = 0;
+    unsigned int skip = 0;
     if (pkt->data[0] == RakNet::ID_RPC) {
       skip = 1;
     } else if (pkt->data[0] == RakNet::ID_TIMESTAMP && pkt->length >= 7 && pkt->data[5] == RakNet::ID_RPC) {
       skip = 6;
     }
-    if (skip > 0) {
+    if (skip > 0 && pkt->length > skip) {
       RakNet::BitStream bs(pkt->data + skip, pkt->length - skip, false);
       std::uint8_t rpc_id = 0;
       std::uint32_t bit_len = 0;

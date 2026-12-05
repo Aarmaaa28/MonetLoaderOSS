@@ -76,8 +76,8 @@ std::string to_lower(std::string_view s)
 {
   std::string out;
   out.reserve(s.size());
-  for (unsigned char c : s) {
-    out.push_back(static_cast<char>(std::tolower(c)));
+  for (char raw : s) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw))));
   }
   return out;
 }
@@ -347,7 +347,7 @@ void discover_storage_paths()
   }
 }
 
-void write_log_line(int prio, const char* level, const char* fmt, std::va_list args)
+__attribute__((format(printf, 3, 0))) void write_log_line(int prio, const char* level, const char* fmt, std::va_list args)
 {
   char buf[1024];
   std::vsnprintf(buf, sizeof(buf), fmt, args);
@@ -513,7 +513,7 @@ dg_standalone::endpoint_kind detect_payload_endpoint_kind(std::string_view text)
   return dg_standalone::endpoint_kind::generic_http;
 }
 
-void log_error(const char* fmt, ...)
+__attribute__((format(printf, 1, 2))) void log_error(const char* fmt, ...)
 {
   std::va_list args;
   va_start(args, fmt);
@@ -651,10 +651,11 @@ void dg_standalone::core::queue_samp_message(std::uint32_t color_rgb, std::strin
 
   std::string clean;
   clean.reserve(std::min<std::size_t>(msg.size(), 144));
-  for (unsigned char ch : msg) {
+  for (char raw : msg) {
+    unsigned char ch = static_cast<unsigned char>(raw);
     if (clean.size() >= 144) break;
     if (ch < 0x20) clean.push_back(' ');
-    else clean.push_back(static_cast<char>(ch));
+    else clean.push_back(raw);
   }
   while (!clean.empty() && clean.back() == ' ') clean.pop_back();
   if (clean.empty()) return;

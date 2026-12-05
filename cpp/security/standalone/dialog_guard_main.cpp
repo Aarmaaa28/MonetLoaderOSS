@@ -136,6 +136,13 @@ const DialogGuardAPI g_api {
 
 extern "C" {
 
+DG_EXPORT aml::ModInfo* __GetModInfo();
+DG_EXPORT void OnModPreLoad();
+DG_EXPORT void OnModLoad();
+DG_EXPORT void OnAllModsLoaded();
+DG_EXPORT void OnModUnload();
+DG_EXPORT jint JNI_OnLoad(JavaVM*, void*);
+
 DG_EXPORT aml::ModInfo* __GetModInfo() { return &g_mod_info; }
 DG_EXPORT void OnModPreLoad() { start_once(); }
 DG_EXPORT void OnModLoad() { start_once(); }

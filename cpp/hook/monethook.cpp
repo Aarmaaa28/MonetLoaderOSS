@@ -38,7 +38,10 @@ void clear_cache(void* start, std::size_t len)
 
 void protect_memory(void* dest, std::size_t size, int prot)
 {
-  static std::size_t page_size = sysconf(_SC_PAGE_SIZE);
+  static std::size_t page_size = []() -> std::size_t {
+    long ps = sysconf(_SC_PAGE_SIZE);
+    return ps > 0 ? static_cast<std::size_t>(ps) : 4096u;
+  }();
   static auto page_size_mask = ~static_cast<uintptr_t>(page_size - 1);
 
   void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dest) & page_size_mask);
@@ -199,7 +202,7 @@ std::pair<monethook::scanner::result, std::uintptr_t> monethook::scanner::patter
         if (i == '?') {
           current_byte.first_nibble_any = true;
         } else {
-          current_byte.byte |= char_to_hex(i) << 4;
+          current_byte.byte |= static_cast<std::uint8_t>(char_to_hex(i) << 4);
         }
       } else {
         if (i == '?') {
@@ -269,7 +272,9 @@ monethook::plt_scanner::plt_scanner(std::uintptr_t base, const char* path)
 
       ElfW(Phdr) pht;
       for (std::size_t i = 0; i < hdr.e_phnum; ++i) {
-        if (!ifs.seekg(hdr.e_phoff + static_cast<std::ifstream::off_type>(i) * sizeof(pht), std::ios::beg)
+        auto ph_off = static_cast<std::ifstream::off_type>(hdr.e_phoff)
+            + static_cast<std::ifstream::off_type>(i * sizeof(pht));
+        if (!ifs.seekg(ph_off, std::ios::beg)
             || !ifs.read(reinterpret_cast<char*>(&pht), sizeof(pht))) {
           break;
         }
