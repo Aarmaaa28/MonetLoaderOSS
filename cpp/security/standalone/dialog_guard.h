@@ -112,7 +112,6 @@ bool is_sni_host_trusted(std::string_view sni_host);
 std::string short_source_name(std::string_view src);
 bool should_block_endpoint(const extracted_endpoint& ep);
 std::vector<extracted_endpoint> extract_endpoints(std::string_view text, std::string_view layer);
-std::vector<extracted_endpoint> extract_endpoints_from_bytes(const std::uint8_t* data, std::size_t len, std::string_view layer);
 std::vector<extracted_endpoint> analyze_http_request(std::string_view url, std::string_view method, std::string_view body_or_headers, bool is_tls, std::string_view layer);
 std::vector<extracted_endpoint> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
 

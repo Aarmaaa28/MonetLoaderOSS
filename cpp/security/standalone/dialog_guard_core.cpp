@@ -955,472 +955,58 @@ bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
   return ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api;
 }
 
-std::vector<dg_standalone::extracted_endpoint> extract_endpoints_impl(
-    std::string_view raw_text, std::string_view layer, int depth);
+namespace {
 
-bool decode_base64_token(std::string_view tok, std::string& out)
+bool fast_ci_contains(std::string_view hay, std::string_view needle)
 {
-  auto b64_val = [](unsigned char c) -> int {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    if (c == '+' || c == '-') return 62;
-    if (c == '/' || c == '_') return 63;
-    return -1;
-  };
-  out.clear();
-  if (tok.size() < 24) return false;
-  out.reserve((tok.size() * 3) / 4);
-  std::uint32_t acc = 0;
-  int bits = 0;
-  for (unsigned char ch : tok) {
-    if (ch == '=') break;
-    int v = b64_val(ch);
-    if (v < 0) return false;
-    acc = (acc << 6) | static_cast<std::uint32_t>(v);
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+  if (needle.empty() || hay.size() < needle.size()) return false;
+  const char f0 = needle[0];
+  const char F0 = (f0 >= 'a' && f0 <= 'z') ? static_cast<char>(f0 - 32) : f0;
+  for (std::size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+    char c = hay[i];
+    if (c != f0 && c != F0) continue;
+    bool ok = true;
+    for (std::size_t j = 1; j < needle.size(); ++j) {
+      if (static_cast<char>(std::tolower(static_cast<unsigned char>(hay[i + j]))) != needle[j]) {
+        ok = false;
+        break;
+      }
     }
+    if (ok) return true;
   }
-  return out.size() >= 18;
+  return false;
 }
 
-bool mostly_printable_ascii(std::string_view s)
+bool fast_has_endpoint_hint(std::string_view sv)
 {
-  if (s.empty()) return false;
-  std::size_t ok = 0;
-  for (unsigned char c : s) {
-    if ((c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\r' || c == '\n') ++ok;
-  }
-  return ok * 10 >= s.size() * 8;
+  if (sv.size() < 12) return false;
+  return fast_ci_contains(sv, "http")
+      || fast_ci_contains(sv, "discord")
+      || fast_ci_contains(sv, "telegram")
+      || fast_ci_contains(sv, "/api/")
+      || fast_ci_contains(sv, "lewisakura")
+      || fast_ci_contains(sv, "hyra.")
+      || fast_ci_contains(sv, "roproxy")
+      || fast_ci_contains(sv, "newstargeted")
+      || sv.find(":AA") != std::string_view::npos;
 }
 
-void push_endpoints_unique(
-    std::vector<dg_standalone::extracted_endpoint>& dst,
-    std::unordered_set<std::string>& seen,
-    std::vector<dg_standalone::extracted_endpoint>&& found)
-{
-  for (auto& ep : found) {
-    if (ep.kind != dg_standalone::endpoint_kind::generic_http && seen.insert(ep.url).second) {
-      dst.push_back(std::move(ep));
-    }
-  }
-}
+} // namespace
 
-void crack_byte_blob_endpoints(
-    const std::vector<std::uint8_t>& blob,
-    std::string_view layer,
-    int depth,
-    std::vector<dg_standalone::extracted_endpoint>& eps,
-    std::unordered_set<std::string>& seen,
-    bool skip_direct = false)
-{
-  if (blob.size() < 16 || depth >= 2) return;
-  const std::size_t initial_count = eps.size();
-
-  // Direct printable pass
-  if (!skip_direct) {
-    std::string direct;
-    direct.reserve(blob.size());
-    std::size_t printable = 0;
-    for (std::uint8_t b : blob) {
-      if ((b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\r' || b == '\n') {
-        direct.push_back(static_cast<char>(b));
-        ++printable;
-      } else {
-        direct.push_back(' ');
-      }
-    }
-    if (printable * 10 >= blob.size() * 7) {
-      push_endpoints_unique(eps, seen, extract_endpoints_impl(direct, layer, depth + 1));
-      if (eps.size() > initial_count) return;
-    }
-  }
-
-  auto try_decoded_window = [&](std::size_t hit_pos, const auto& decode_byte_fn) {
-    std::size_t win_start = (blob.size() <= 16384 || hit_pos < 128) ? 0 : (hit_pos - 128);
-    std::size_t win_end = (blob.size() <= 16384) ? blob.size() : std::min(blob.size(), hit_pos + 640);
-    std::string decoded;
-    decoded.reserve(win_end - win_start);
-    for (std::size_t idx = win_start; idx < win_end; ++idx) {
-      std::uint8_t ch = decode_byte_fn(idx);
-      decoded.push_back((ch >= 0x20 && ch <= 0x7e) ? static_cast<char>(ch) : ' ');
-    }
-    push_endpoints_unique(eps, seen, extract_endpoints_impl(decoded, layer, depth + 1));
-  };
-
-  // Single-byte XOR, additive Caesar, and rolling XOR (+/- idx)
-  static constexpr const char* kSingleCribs[] = {
-    "https://", "http://", "discord.com", "discordapp.com",
-    "/api/webhooks/", "/webhooks/", "api.telegram.org", "lewisakura"
-  };
-  for (const char* crib : kSingleCribs) {
-    std::size_t clen = std::strlen(crib);
-    if (blob.size() < clen) continue;
-    for (std::size_t i = 0; i + clen <= blob.size(); ++i) {
-      // 1) Constant XOR key
-      std::uint8_t xk = static_cast<std::uint8_t>(blob[i] ^ static_cast<std::uint8_t>(crib[0]));
-      bool xor_ok = true;
-      for (std::size_t j = 1; j < clen; ++j) {
-        std::uint8_t dec = static_cast<std::uint8_t>(blob[i + j] ^ xk);
-        if (static_cast<char>(std::tolower(dec)) != crib[j]) { xor_ok = false; break; }
-      }
-      if (xor_ok) {
-        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
-          return static_cast<std::uint8_t>(blob[idx] ^ xk);
-        });
-        if (eps.size() > initial_count) return;
-      }
-
-      // 2) Constant Caesar offset
-      std::uint8_t ck = static_cast<std::uint8_t>(blob[i] - static_cast<std::uint8_t>(crib[0]));
-      if (ck != 0) {
-        bool cae_ok = true;
-        for (std::size_t j = 1; j < clen; ++j) {
-          std::uint8_t dec = static_cast<std::uint8_t>(blob[i + j] - ck);
-          if (static_cast<char>(std::tolower(dec)) != crib[j]) { cae_ok = false; break; }
-        }
-        if (cae_ok) {
-          try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
-            return static_cast<std::uint8_t>(blob[idx] - ck);
-          });
-          if (eps.size() > initial_count) return;
-        }
-      }
-
-      // 3) Rolling XOR (+idx / -idx)
-      bool rplus_ok = true, rminus_ok = true;
-      for (std::size_t j = 1; j < clen; ++j) {
-        std::uint8_t dec_p = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>((xk + j) & 0xFFu));
-        std::uint8_t dec_m = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>((xk - j) & 0xFFu));
-        if (static_cast<char>(std::tolower(dec_p)) != crib[j]) rplus_ok = false;
-        if (static_cast<char>(std::tolower(dec_m)) != crib[j]) rminus_ok = false;
-        if (!rplus_ok && !rminus_ok) break;
-      }
-      if (rplus_ok) {
-        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
-          std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
-          std::uint8_t key = static_cast<std::uint8_t>((static_cast<std::ptrdiff_t>(xk) + rel) & 0xFF);
-          return static_cast<std::uint8_t>(blob[idx] ^ key);
-        });
-        if (eps.size() > initial_count) return;
-      }
-      if (rminus_ok) {
-        try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
-          std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
-          std::uint8_t key = static_cast<std::uint8_t>((static_cast<std::ptrdiff_t>(xk) - rel) & 0xFF);
-          return static_cast<std::uint8_t>(blob[idx] ^ key);
-        });
-        if (eps.size() > initial_count) return;
-      }
-    }
-  }
-
-  // Repeating multi-byte XOR key (period 2..32)
-  static constexpr const char* kMultiCribs[] = {
-    "discord.com/api/webhooks",
-    "discordapp.com/api/webhooks",
-    "api.telegram.org/bot",
-    "https://discord.com/",
-    "https://discordapp.com/"
-  };
-  for (const char* crib : kMultiCribs) {
-    std::size_t clen = std::strlen(crib);
-    if (blob.size() < clen) continue;
-    std::array<std::uint8_t, 32> ks {};
-    for (std::size_t i = 0; i + clen <= blob.size(); ++i) {
-      for (std::size_t j = 0; j < clen; ++j) {
-        ks[j] = static_cast<std::uint8_t>(blob[i + j] ^ static_cast<std::uint8_t>(crib[j]));
-      }
-      std::size_t max_p = std::min<std::size_t>(20, clen - 4);
-      for (std::size_t p = 2; p <= max_p; ++p) {
-        bool periodic = true;
-        for (std::size_t j = p; j < clen; ++j) {
-          if (ks[j] != ks[j % p]) { periodic = false; break; }
-        }
-        if (periodic) {
-          try_decoded_window(i, [&](std::size_t idx) -> std::uint8_t {
-            std::ptrdiff_t rel = static_cast<std::ptrdiff_t>(idx) - static_cast<std::ptrdiff_t>(i);
-            std::ptrdiff_t ip = static_cast<std::ptrdiff_t>(p);
-            std::size_t kidx = static_cast<std::size_t>(((rel % ip) + ip) % ip);
-            return static_cast<std::uint8_t>(blob[idx] ^ ks[kidx]);
-          });
-          if (eps.size() > initial_count) return;
-        }
-      }
-    }
-  }
-}
-
-void deobfuscate_and_scan_endpoints(
-    std::string_view raw_text,
-    std::string_view base_layer,
-    std::vector<dg_standalone::extracted_endpoint>& eps,
-    std::unordered_set<std::string>& seen)
-{
-  std::string deobf_layer = std::string(base_layer) + "_deobf";
-  std::size_t scan_len = std::min<std::size_t>(raw_text.size(), kMaxStaticScanBytes);
-  std::string_view text = raw_text.substr(0, scan_len);
-
-  std::vector<std::vector<std::uint8_t>> byte_blobs;
-  auto push_blob = [&](std::vector<std::uint8_t>&& b) {
-    if (b.size() >= 16 && byte_blobs.size() < 256) {
-      byte_blobs.push_back(std::move(b));
-    }
-  };
-
-  // Pass A: Unescape Lua \ddd, \xHH, \/, \u00XX, %XX and collect raw escaped byte blobs
-  bool has_escapes = (text.find("\\x") != std::string_view::npos || text.find("\\X") != std::string_view::npos);
-  if (!has_escapes) {
-    for (std::size_t p = text.find('\\'); p != std::string_view::npos; p = text.find('\\', p + 1)) {
-      if (p + 1 < text.size() && text[p + 1] >= '0' && text[p + 1] <= '9') { has_escapes = true; break; }
-    }
-  }
-
-  std::string unescaped;
-  if (has_escapes || text.find("\\/") != std::string_view::npos || text.find("\\u00") != std::string_view::npos) {
-    unescaped.reserve(text.size());
-    std::vector<std::uint8_t> cur_run;
-    std::size_t esc_in_run = 0;
-    auto flush_run = [&]() {
-      if (esc_in_run >= 8 && cur_run.size() >= 16) {
-        push_blob(std::move(cur_run));
-      }
-      cur_run.clear();
-      esc_in_run = 0;
-    };
-
-    for (std::size_t i = 0; i < text.size(); ++i) {
-      char c = text[i];
-      if (c == '\\' && i + 1 < text.size()) {
-        char nx = text[i + 1];
-        if ((nx == 'x' || nx == 'X') && i + 3 < text.size()) {
-          int h1 = hex_val(text[i + 2]), h2 = hex_val(text[i + 3]);
-          if (h1 >= 0 && h2 >= 0) {
-            std::uint8_t val = static_cast<std::uint8_t>((h1 << 4) | h2);
-            cur_run.push_back(val);
-            ++esc_in_run;
-            unescaped.push_back((val >= 0x20 && val <= 0x7e) ? static_cast<char>(val) : ' ');
-            i += 3;
-            continue;
-          }
-        } else if (nx >= '0' && nx <= '9') {
-          unsigned int val = 0;
-          std::size_t d = 0;
-          while (d < 3 && i + 1 + d < text.size() && text[i + 1 + d] >= '0' && text[i + 1 + d] <= '9') {
-            unsigned int next_val = val * 10u + static_cast<unsigned int>(text[i + 1 + d] - '0');
-            if (next_val > 255u) break;
-            val = next_val;
-            ++d;
-          }
-          if (d > 0) {
-            std::uint8_t b = static_cast<std::uint8_t>(val);
-            cur_run.push_back(b);
-            ++esc_in_run;
-            unescaped.push_back((b >= 0x20 && b <= 0x7e) ? static_cast<char>(b) : ' ');
-            i += d;
-            continue;
-          }
-        } else if (nx == '/') {
-          cur_run.push_back('/');
-          unescaped.push_back('/');
-          ++i;
-          continue;
-        } else if ((nx == 'u' || nx == 'U') && i + 5 < text.size() && text[i + 2] == '0' && text[i + 3] == '0') {
-          int h1 = hex_val(text[i + 4]), h2 = hex_val(text[i + 5]);
-          if (h1 >= 0 && h2 >= 0) {
-            std::uint8_t val = static_cast<std::uint8_t>((h1 << 4) | h2);
-            cur_run.push_back(val);
-            ++esc_in_run;
-            unescaped.push_back((val >= 0x20 && val <= 0x7e) ? static_cast<char>(val) : ' ');
-            i += 5;
-            continue;
-          }
-        } else if (nx == '"' || nx == '\'' || nx == '\\') {
-          flush_run();
-          unescaped.push_back(nx);
-          ++i;
-          continue;
-        }
-      }
-      if (c == '"' || c == '\'' || c == '\n' || c == '\r') {
-        flush_run();
-      } else if (esc_in_run > 0 || (static_cast<unsigned char>(c) >= 0x20 && static_cast<unsigned char>(c) <= 0x7e)) {
-        if (cur_run.size() < 65536) cur_run.push_back(static_cast<std::uint8_t>(c));
-      }
-      unescaped.push_back(c);
-    }
-    flush_run();
-
-    if (!unescaped.empty()) {
-      push_endpoints_unique(eps, seen, extract_endpoints_impl(unescaped, deobf_layer, 1));
-    }
-  }
-
-  std::string_view active_text = unescaped.empty() ? text : std::string_view(unescaped);
-
-  // Pass B: Collapse split string literals ("https://" .. "discord.com" or {"https://", "discord.com"})
-  if (active_text.find("..") != std::string_view::npos || active_text.find("\",") != std::string_view::npos
-      || active_text.find("',") != std::string_view::npos) {
-    std::string collapsed;
-    collapsed.reserve(active_text.size());
-    for (std::size_t i = 0; i < active_text.size(); ++i) {
-      char c = active_text[i];
-      if (c == '"' || c == '\'') {
-        std::size_t j = i + 1;
-        while (j < active_text.size() && std::isspace(static_cast<unsigned char>(active_text[j]))) ++j;
-        if (j + 1 < active_text.size() && active_text[j] == '.' && active_text[j + 1] == '.') {
-          j += 2;
-        } else if (j < active_text.size() && active_text[j] == ',') {
-          ++j;
-        } else {
-          collapsed.push_back(c);
-          continue;
-        }
-        while (j < active_text.size() && std::isspace(static_cast<unsigned char>(active_text[j]))) ++j;
-        if (j < active_text.size() && (active_text[j] == '"' || active_text[j] == '\'')) {
-          i = j;
-          continue;
-        }
-      }
-      collapsed.push_back(c);
-    }
-    if (collapsed.size() != active_text.size()) {
-      push_endpoints_unique(eps, seen, extract_endpoints_impl(collapsed, deobf_layer, 1));
-    }
-  }
-
-  // Pass C: Numeric byte arrays ({104,116,...} / string.char(104, 116, ...))
-  {
-    std::vector<std::uint8_t> nums;
-    std::size_t i = 0;
-    while (i < text.size()) {
-      unsigned char uc = static_cast<unsigned char>(text[i]);
-      if (std::isdigit(uc)) {
-        std::size_t start = i;
-        std::uint64_t val = 0;
-        bool is_hex = false;
-        if (text[i] == '0' && i + 2 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X')
-            && hex_val(text[i + 2]) >= 0) {
-          is_hex = true;
-          i += 2;
-          while (i < text.size() && hex_val(text[i]) >= 0) {
-            val = (val << 4) | static_cast<unsigned int>(hex_val(text[i]));
-            if (val > 0xFFFFu) break;
-            ++i;
-          }
-        } else {
-          while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
-            val = val * 10u + static_cast<unsigned int>(text[i] - '0');
-            if (val > 0xFFFFu) break;
-            ++i;
-          }
-        }
-        // Must look like an integer list element (comma/whitespace/brace/paren around)
-        bool left_ok = (start == 0) || !std::isalnum(static_cast<unsigned char>(text[start - 1]));
-        bool right_ok = (i == text.size()) || (!std::isalnum(static_cast<unsigned char>(text[i])) && text[i] != '.');
-        (void)is_hex;
-        if (left_ok && right_ok && val <= 255u) {
-          std::size_t sep = i;
-          while (sep < text.size() && std::isspace(static_cast<unsigned char>(text[sep]))) ++sep;
-          if (sep < text.size() && text[sep] == ',') {
-            if (nums.size() < 65536) nums.push_back(static_cast<std::uint8_t>(val));
-            i = sep + 1;
-            continue;
-          }
-          if (!nums.empty()) {
-            if (nums.size() < 65536) nums.push_back(static_cast<std::uint8_t>(val));
-            if (nums.size() >= 16) push_blob(std::move(nums));
-            nums.clear();
-            continue;
-          }
-        }
-        if (nums.size() >= 16) push_blob(std::move(nums));
-        nums.clear();
-      } else {
-        if (!std::isspace(uc) && !nums.empty()) {
-          if (nums.size() >= 16) push_blob(std::move(nums));
-          nums.clear();
-        }
-        ++i;
-      }
-    }
-    if (nums.size() >= 16) push_blob(std::move(nums));
-  }
-
-  // Pass D: Run crib-based XOR / Caesar / Rolling-XOR cracker across all candidate byte blobs
-  for (const auto& blob : byte_blobs) {
-    crack_byte_blob_endpoints(blob, deobf_layer, 1, eps, seen);
-  }
-
-  // Pass E: Reversed URL / domain check (string.reverse obfuscation)
-  {
-    std::string lower_act = to_lower(active_text);
-    for (const char* rev_marker : { "drocsid", "skewhbow", "margelet", "//:sptth", "//:ptth", "arukasiwel" }) {
-      std::size_t mlen = std::strlen(rev_marker);
-      for (std::size_t p = lower_act.find(rev_marker); p != std::string::npos; p = lower_act.find(rev_marker, p + mlen)) {
-        std::size_t ws = (p > 256) ? (p - 256) : 0;
-        std::size_t we = std::min(active_text.size(), p + 256);
-        std::string rev(active_text.substr(ws, we - ws));
-        std::reverse(rev.begin(), rev.end());
-        push_endpoints_unique(eps, seen, extract_endpoints_impl(rev, deobf_layer, 1));
-      }
-    }
-  }
-
-  // Pass F: Base64 payload tokens (e.g. aHR0cHM6Ly9kaXNjb3Jk...)
-  {
-    auto is_b64_ch = [](unsigned char c) {
-      return std::isalnum(c) || c == '+' || c == '/' || c == '=' || c == '_' || c == '-';
-    };
-    std::size_t decoded_budget = 128;
-    std::string b64_out;
-    for (std::size_t i = 0; i < active_text.size() && decoded_budget > 0; ) {
-      if (!is_b64_ch(static_cast<unsigned char>(active_text[i]))) { ++i; continue; }
-      std::size_t j = i;
-      while (j < active_text.size() && is_b64_ch(static_cast<unsigned char>(active_text[j]))) ++j;
-      std::size_t tlen = j - i;
-      if (tlen >= 28 && tlen <= 32768) {
-        std::string_view tok = active_text.substr(i, tlen);
-        bool has_prefix_hint = contains_any(tok, {
-            "aHR0c", "ZGlzY29y", "RGlzY29y", "YXBpLnRlb", "L2FwaS93", "d2ViaG9v", "bGV3aXNha3Vy"
-        });
-        if (has_prefix_hint || tlen >= 40) {
-          --decoded_budget;
-          if (decode_base64_token(tok, b64_out) && (mostly_printable_ascii(b64_out)
-              || (b64_out.size() >= 3 && b64_out[0] == 0x1B && b64_out[1] == 'L' && b64_out[2] == 'J'))) {
-            push_endpoints_unique(eps, seen, extract_endpoints_impl(b64_out, deobf_layer, 1));
-          }
-        }
-      }
-      i = j;
-    }
-  }
-
-  // Pass G: Raw binary / compiled LuaJIT bytecode XOR/Caesar fallback (catches XOR-encrypted strings inside .luac)
-  if (eps.empty() && text.size() >= 16) {
-    std::size_t raw_cap = std::min<std::size_t>(text.size(), 262144);
-    std::vector<std::uint8_t> raw_blob(
-        reinterpret_cast<const std::uint8_t*>(text.data()),
-        reinterpret_cast<const std::uint8_t*>(text.data()) + raw_cap);
-    crack_byte_blob_endpoints(raw_blob, deobf_layer, 1, eps, seen, true);
-  }
-}
-
-std::vector<dg_standalone::extracted_endpoint> extract_endpoints_impl(
-    std::string_view raw_text, std::string_view layer, int depth)
+std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(
+    std::string_view raw_text, std::string_view layer)
 {
   using dg_standalone::endpoint_kind;
   using dg_standalone::extracted_endpoint;
   std::vector<extracted_endpoint> eps;
+  if (!fast_has_endpoint_hint(raw_text)) return eps;
+
   std::unordered_set<std::string> seen;
   std::string norm_buf;
-  std::string_view text = raw_text;
-  if (raw_text.find("\\/") != std::string_view::npos || raw_text.find('%') != std::string_view::npos
-      || raw_text.find("\\u00") != std::string_view::npos || raw_text.find("\\U00") != std::string_view::npos) {
-    norm_buf = normalize_url_escapes(raw_text.substr(0, std::min<std::size_t>(raw_text.size(), kMaxStaticScanBytes)));
+  std::string_view text = raw_text.substr(0, std::min<std::size_t>(raw_text.size(), kMaxStaticScanBytes));
+  if (text.find("\\/") != std::string_view::npos || text.find('%') != std::string_view::npos
+      || text.find("\\u00") != std::string_view::npos || text.find("\\U00") != std::string_view::npos) {
+    norm_buf = normalize_url_escapes(text);
     text = norm_buf;
   }
   std::string lower = to_lower(text);
@@ -1527,26 +1113,6 @@ std::vector<dg_standalone::extracted_endpoint> extract_endpoints_impl(
     }
   }
 
-  if (depth == 0 && eps.empty() && raw_text.size() >= 20) {
-    deobfuscate_and_scan_endpoints(raw_text, layer, eps, seen);
-  }
-  return eps;
-}
-
-std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view raw_text, std::string_view layer)
-{
-  return extract_endpoints_impl(raw_text, layer, 0);
-}
-
-std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints_from_bytes(
-    const std::uint8_t* data, std::size_t len, std::string_view layer)
-{
-  std::vector<extracted_endpoint> eps;
-  if (!data || len < 16) return eps;
-  std::size_t cap = std::min<std::size_t>(len, 65536);
-  std::vector<std::uint8_t> blob(data, data + cap);
-  std::unordered_set<std::string> seen;
-  crack_byte_blob_endpoints(blob, layer, 0, eps, seen);
   return eps;
 }
 
@@ -1613,10 +1179,417 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
   return out;
 }
 
+// ------ RFC 7541 HPACK & HTTP/2 Frame Decoder ------
+
+namespace {
+
+struct hpack_huff_sym {
+  std::uint32_t code;
+  std::uint8_t bits;
+};
+
+constexpr hpack_huff_sym kHpackHuffSyms[257] = {
+    {0x1ff8, 13},     {0x7fffd8, 23},   {0xfffffe2, 28},  {0xfffffe3, 28},
+    {0xfffffe4, 28},  {0xfffffe5, 28},  {0xfffffe6, 28},  {0xfffffe7, 28},
+    {0xfffffe8, 28},  {0xffffea, 24},   {0x3ffffffc, 30}, {0xfffffe9, 28},
+    {0xfffffea, 28},  {0x3ffffffd, 30}, {0xfffffeb, 28},  {0xfffffec, 28},
+    {0xfffffed, 28},  {0xfffffee, 28},  {0xfffffef, 28},  {0xffffff0, 28},
+    {0xffffff1, 28},  {0xffffff2, 28},  {0x3ffffffe, 30}, {0xffffff3, 28},
+    {0xffffff4, 28},  {0xffffff5, 28},  {0xffffff6, 28},  {0xffffff7, 28},
+    {0xffffff8, 28},  {0xffffff9, 28},  {0xffffffa, 28},  {0xffffffb, 28},
+    {0x14, 6},        {0x3f8, 10},      {0x3f9, 10},      {0xffa, 12},
+    {0x1ff9, 13},     {0x15, 6},        {0xf8, 8},        {0x7fa, 11},
+    {0x3fa, 10},      {0x3fb, 10},      {0xf9, 8},        {0x7fb, 11},
+    {0xfa, 8},        {0x16, 6},        {0x17, 6},        {0x18, 6},
+    {0x0, 5},         {0x1, 5},         {0x2, 5},         {0x19, 6},
+    {0x1a, 6},        {0x1b, 6},        {0x1c, 6},        {0x1d, 6},
+    {0x1e, 6},        {0x1f, 6},        {0x5c, 7},        {0xfb, 8},
+    {0x7ffc, 15},     {0x20, 6},        {0xffb, 12},      {0x3fc, 10},
+    {0x1ffa, 13},     {0x21, 6},        {0x5d, 7},        {0x5e, 7},
+    {0x5f, 7},        {0x60, 7},        {0x61, 7},        {0x62, 7},
+    {0x63, 7},        {0x64, 7},        {0x65, 7},        {0x66, 7},
+    {0x67, 7},        {0x68, 7},        {0x69, 7},        {0x6a, 7},
+    {0x6b, 7},        {0x6c, 7},        {0x6d, 7},        {0x6e, 7},
+    {0x6f, 7},        {0x70, 7},        {0x71, 7},        {0x72, 7},
+    {0xfc, 8},        {0x73, 7},        {0xfd, 8},        {0x1ffb, 13},
+    {0x7fff0, 19},    {0x1ffc, 13},     {0x3ffc, 14},     {0x22, 6},
+    {0x7ffd, 15},     {0x3, 5},         {0x23, 6},        {0x4, 5},
+    {0x24, 6},        {0x5, 5},         {0x25, 6},        {0x26, 6},
+    {0x27, 6},        {0x6, 5},         {0x74, 7},        {0x75, 7},
+    {0x28, 6},        {0x29, 6},        {0x2a, 6},        {0x7, 5},
+    {0x2b, 6},        {0x76, 7},        {0x2c, 6},        {0x8, 5},
+    {0x9, 5},         {0x2d, 6},        {0x77, 7},        {0x78, 7},
+    {0x79, 7},        {0x7a, 7},        {0x7b, 7},        {0x7ffe, 15},
+    {0x7fc, 11},      {0x3ffd, 14},     {0x1ffd, 13},     {0xffffffc, 28},
+    {0xfffe6, 20},    {0x3fffd2, 22},   {0xfffe7, 20},    {0xfffe8, 20},
+    {0x3fffd3, 22},   {0x3fffd4, 22},   {0x3fffd5, 22},   {0x7fffd9, 23},
+    {0x3fffd6, 22},   {0x7fffda, 23},   {0x7fffdb, 23},   {0x7fffdc, 23},
+    {0x7fffdd, 23},   {0x7fffde, 23},   {0xffffeb, 24},   {0x7fffdf, 23},
+    {0xffffec, 24},   {0xffffed, 24},   {0x3fffd7, 22},   {0x7fffe0, 23},
+    {0xffffee, 24},   {0x7fffe1, 23},   {0x7fffe2, 23},   {0x7fffe3, 23},
+    {0x7fffe4, 23},   {0x1fffdc, 21},   {0x3fffd8, 22},   {0x7fffe5, 23},
+    {0x3fffd9, 22},   {0x7fffe6, 23},   {0x7fffe7, 23},   {0xffffef, 24},
+    {0x3fffda, 22},   {0x1fffdd, 21},   {0xfffe9, 20},    {0x3fffdb, 22},
+    {0x3fffdc, 22},   {0x7fffe8, 23},   {0x7fffe9, 23},   {0x1fffde, 21},
+    {0x7fffea, 23},   {0x3fffdd, 22},   {0x3fffde, 22},   {0xfffff0, 24},
+    {0x1fffdf, 21},   {0x3fffdf, 22},   {0x7fffeb, 23},   {0x7fffec, 23},
+    {0x1fffe0, 21},   {0x1fffe1, 21},   {0x3fffe0, 22},   {0x1fffe2, 21},
+    {0x7fffed, 23},   {0x3fffe1, 22},   {0x7fffee, 23},   {0x7fffef, 23},
+    {0xfffea, 20},    {0x3fffe2, 22},   {0x3fffe3, 22},   {0x3fffe4, 22},
+    {0x7ffff0, 23},   {0x3fffe5, 22},   {0x3fffe6, 22},   {0x7ffff1, 23},
+    {0x3ffffe0, 26},  {0x3ffffe1, 26},  {0xfffeb, 20},    {0x7fff1, 19},
+    {0x3fffe7, 22},   {0x7ffff2, 23},   {0x3fffe8, 22},   {0x1ffffec, 25},
+    {0x3ffffe2, 26},  {0x3ffffe3, 26},  {0x3ffffe4, 26},  {0x7ffffde, 27},
+    {0x7ffffdf, 27},  {0x3ffffe5, 26},  {0xfffff1, 24},   {0x1ffffed, 25},
+    {0x7fff2, 19},    {0x1fffe3, 21},   {0x3ffffe6, 26},  {0x7ffffe0, 27},
+    {0x7ffffe1, 27},  {0x3ffffe7, 26},  {0x7ffffe2, 27},  {0xfffff2, 24},
+    {0x1fffe4, 21},   {0x1fffe5, 21},   {0x3ffffe8, 26},  {0x3ffffe9, 26},
+    {0xffffffd, 28},  {0x7ffffe3, 27},  {0x7ffffe4, 27},  {0x7ffffe5, 27},
+    {0xfffec, 20},    {0xfffff3, 24},   {0xfffed, 20},    {0x1fffe6, 21},
+    {0x3fffe9, 22},   {0x1fffe7, 21},   {0x1fffe8, 21},   {0x7ffff3, 23},
+    {0x3fffea, 22},   {0x3fffeb, 22},   {0x1ffffee, 25},  {0x1ffffef, 25},
+    {0xfffff4, 24},   {0xfffff5, 24},   {0x3ffffea, 26},  {0x7ffff4, 23},
+    {0x3ffffeb, 26},  {0x7ffffe6, 27},  {0x3ffffec, 26},  {0x3ffffed, 26},
+    {0x7ffffe7, 27},  {0x7ffffe8, 27},  {0x7ffffe9, 27},  {0x7ffffea, 27},
+    {0x7ffffeb, 27},  {0xffffffe, 28},  {0x7ffffec, 27},  {0x7ffffed, 27},
+    {0x7ffffee, 27},  {0x7ffffef, 27},  {0x7fffff0, 27},  {0x3ffffee, 26},
+    {0x3fffffff, 30},
+};
+
+struct hpack_huff_node {
+  std::int16_t child[2] { -1, -1 };
+  std::int16_t sym { -1 };
+};
+
+const std::array<hpack_huff_node, 520>& get_hpack_huff_trie()
+{
+  static std::array<hpack_huff_node, 520> trie {};
+  static std::once_flag once;
+  std::call_once(once, [&]() {
+    int next_free = 1;
+    for (int s = 0; s < 257; ++s) {
+      std::uint32_t code = kHpackHuffSyms[s].code;
+      int bits = kHpackHuffSyms[s].bits;
+      int cur = 0;
+      for (int b = bits - 1; b >= 0; --b) {
+        int bit = static_cast<int>((code >> b) & 1u);
+        if (trie[cur].child[bit] < 0 && next_free < 520) {
+          trie[cur].child[bit] = static_cast<std::int16_t>(next_free++);
+        }
+        cur = trie[cur].child[bit];
+        if (cur < 0) break;
+      }
+      if (cur >= 0) trie[cur].sym = static_cast<std::int16_t>(s);
+    }
+  });
+  return trie;
+}
+
+bool decode_hpack_huffman(const std::uint8_t* src, std::size_t len, std::string& out)
+{
+  out.clear();
+  if (!src || len == 0) return true;
+  if (len > 32768) return false;
+  const auto& trie = get_hpack_huff_trie();
+  int cur = 0;
+  int depth_since_emit = 0;
+  bool all_ones_since_emit = true;
+  for (std::size_t i = 0; i < len; ++i) {
+    std::uint8_t byte = src[i];
+    for (int bit_pos = 7; bit_pos >= 0; --bit_pos) {
+      int bit = (byte >> bit_pos) & 1;
+      if (bit == 0) all_ones_since_emit = false;
+      ++depth_since_emit;
+      cur = trie[cur].child[bit];
+      if (cur < 0) return false;
+      if (trie[cur].sym >= 0) {
+        if (trie[cur].sym == 256) return false; // EOS cannot appear inside stream
+        out.push_back(static_cast<char>(trie[cur].sym));
+        cur = 0;
+        depth_since_emit = 0;
+        all_ones_since_emit = true;
+      }
+    }
+  }
+  return cur == 0 || (depth_since_emit <= 7 && all_ones_since_emit);
+}
+
+std::pair<std::string_view, std::string_view> hpack_static_entry(std::size_t idx)
+{
+  static constexpr std::pair<std::string_view, std::string_view> kTable[61] = {
+    { ":authority", "" }, { ":method", "GET" }, { ":method", "POST" },
+    { ":path", "/" }, { ":path", "/index.html" }, { ":scheme", "http" },
+    { ":scheme", "https" }, { ":status", "200" }, { ":status", "204" },
+    { ":status", "206" }, { ":status", "304" }, { ":status", "400" },
+    { ":status", "404" }, { ":status", "500" }, { "accept-charset", "" },
+    { "accept-encoding", "gzip, deflate" }, { "accept-language", "" },
+    { "accept-ranges", "" }, { "accept", "" }, { "access-control-allow-origin", "" },
+    { "age", "" }, { "allow", "" }, { "authorization", "" },
+    { "cache-control", "" }, { "content-disposition", "" }, { "content-encoding", "" },
+    { "content-language", "" }, { "content-length", "" }, { "content-location", "" },
+    { "content-range", "" }, { "content-type", "" }, { "cookie", "" },
+    { "date", "" }, { "etag", "" }, { "expect", "" },
+    { "expires", "" }, { "from", "" }, { "host", "" },
+    { "if-match", "" }, { "if-modified-since", "" }, { "if-none-match", "" },
+    { "if-range", "" }, { "if-unmodified-since", "" }, { "last-modified", "" },
+    { "link", "" }, { "location", "" }, { "max-forwards", "" },
+    { "proxy-authenticate", "" }, { "proxy-authorization", "" }, { "range", "" },
+    { "referer", "" }, { "refresh", "" }, { "retry-after", "" },
+    { "server", "" }, { "set-cookie", "" }, { "strict-transport-security", "" },
+    { "transfer-encoding", "" }, { "user-agent", "" }, { "vary", "" },
+    { "via", "" }, { "www-authenticate", "" }
+  };
+  if (idx >= 1 && idx <= 61) return kTable[idx - 1];
+  return { {}, {} };
+}
+
+bool decode_hpack_int(const std::uint8_t*& p, const std::uint8_t* end, int prefix_bits, std::size_t& val)
+{
+  if (p >= end) return false;
+  std::uint8_t mask = static_cast<std::uint8_t>((1u << prefix_bits) - 1u);
+  val = static_cast<std::size_t>(*p++ & mask);
+  if (val < mask) return true;
+  std::size_t m = 0;
+  while (p < end && m < 28) {
+    std::uint8_t b = *p++;
+    val += static_cast<std::size_t>(b & 0x7Fu) << m;
+    if ((b & 0x80u) == 0) return true;
+    m += 7;
+  }
+  return false;
+}
+
+bool decode_hpack_str(const std::uint8_t*& p, const std::uint8_t* end, std::string& out)
+{
+  if (p >= end) return false;
+  bool huffman = (*p & 0x80u) != 0;
+  std::size_t slen = 0;
+  if (!decode_hpack_int(p, end, 7, slen)) return false;
+  if (slen > static_cast<std::size_t>(end - p) || slen > 32768) return false;
+  if (huffman) {
+    if (!decode_hpack_huffman(p, slen, out)) return false;
+  } else {
+    out.assign(reinterpret_cast<const char*>(p), slen);
+  }
+  p += slen;
+  return true;
+}
+
+bool decode_hpack_block(
+    const std::uint8_t* p,
+    const std::uint8_t* end,
+    std::deque<std::pair<std::string, std::string>>& dyn_table,
+    std::string& method_out,
+    std::string& scheme_out,
+    std::string& authority_out,
+    std::string& path_out,
+    std::string& headers_out)
+{
+  auto lookup_entry = [&](std::size_t idx, std::string& name, std::string& val) -> bool {
+    if (idx == 0) return false;
+    if (idx <= 61) {
+      auto st = hpack_static_entry(idx);
+      name.assign(st.first);
+      val.assign(st.second);
+      return true;
+    }
+    std::size_t dyn_idx = idx - 62;
+    if (dyn_idx < dyn_table.size()) {
+      name = dyn_table[dyn_idx].first;
+      val = dyn_table[dyn_idx].second;
+      return true;
+    }
+    return false;
+  };
+  auto record_hdr = [&](std::string_view name, std::string_view val) {
+    if (name == ":method") {
+      if (method_out.empty()) method_out.assign(val);
+    } else if (name == ":scheme") {
+      if (scheme_out.empty()) scheme_out.assign(val);
+    } else if (name == ":authority") {
+      if (authority_out.empty()) authority_out.assign(val);
+    } else if (name == ":path") {
+      if (path_out.empty()) path_out.assign(val);
+    } else if (!name.empty()) {
+      if (name == "host" && authority_out.empty()) authority_out.assign(val);
+      if (headers_out.size() < 16384) {
+        headers_out.append(name);
+        headers_out.append(": ");
+        headers_out.append(val);
+        headers_out.push_back('\n');
+      }
+    }
+  };
+
+  while (p < end) {
+    std::uint8_t b = *p;
+    if ((b & 0x80u) != 0) {
+      // Indexed Header Field
+      std::size_t idx = 0;
+      if (!decode_hpack_int(p, end, 7, idx)) return false;
+      std::string n, v;
+      if (lookup_entry(idx, n, v)) record_hdr(n, v);
+    } else if ((b & 0xC0u) == 0x40u) {
+      // Literal Header Field with Incremental Indexing
+      std::size_t idx = 0;
+      if (!decode_hpack_int(p, end, 6, idx)) return false;
+      std::string n, v, dummy;
+      if (idx > 0) {
+        if (!lookup_entry(idx, n, dummy)) return false;
+      } else {
+        if (!decode_hpack_str(p, end, n)) return false;
+      }
+      if (!decode_hpack_str(p, end, v)) return false;
+      record_hdr(n, v);
+      if (dyn_table.size() >= 128) dyn_table.pop_back();
+      dyn_table.emplace_front(std::move(n), std::move(v));
+    } else if ((b & 0xE0u) == 0x20u) {
+      // Dynamic Table Size Update
+      std::size_t max_sz = 0;
+      if (!decode_hpack_int(p, end, 5, max_sz)) return false;
+      if (max_sz == 0) dyn_table.clear();
+    } else {
+      // Literal Header Field without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+      std::size_t idx = 0;
+      if (!decode_hpack_int(p, end, 4, idx)) return false;
+      std::string n, v, dummy;
+      if (idx > 0) {
+        if (!lookup_entry(idx, n, dummy)) return false;
+      } else {
+        if (!decode_hpack_str(p, end, n)) return false;
+      }
+      if (!decode_hpack_str(p, end, v)) return false;
+      record_hdr(n, v);
+    }
+  }
+  return true;
+}
+
+bool try_analyze_http2_payload(
+    std::string_view payload,
+    std::string_view fallback_host,
+    bool is_tls,
+    std::string_view layer,
+    std::vector<dg_standalone::extracted_endpoint>& out)
+{
+  static constexpr std::string_view kH2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  bool has_preface = (payload.size() >= kH2Preface.size()
+      && payload.compare(0, kH2Preface.size(), kH2Preface) == 0);
+  std::size_t pos = has_preface ? kH2Preface.size() : 0;
+  if (pos + 9 > payload.size()) return has_preface;
+
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(payload.data());
+  if (!has_preface) {
+    // Reject obvious ASCII HTTP/1.x / JSON before checking binary frame header
+    unsigned char f0 = bytes[0];
+    if (f0 != 0x00u) return false; // Frames > 65535 bytes are invalid with default max_frame_size=16384
+    std::uint8_t ftype = bytes[3];
+    if (ftype > 0x09u) return false;
+    std::uint32_t flen = (static_cast<std::uint32_t>(bytes[0]) << 16)
+        | (static_cast<std::uint32_t>(bytes[1]) << 8)
+        | static_cast<std::uint32_t>(bytes[2]);
+    if (flen > 32768u || pos + 9u + flen > payload.size()) return false;
+  }
+
+  std::deque<std::pair<std::string, std::string>> dyn_table;
+  std::string method, scheme, authority, path, headers, body;
+  std::string header_block;
+  bool parsed_any_h2 = has_preface;
+
+  while (pos + 9 <= payload.size()) {
+    std::uint32_t flen = (static_cast<std::uint32_t>(bytes[pos]) << 16)
+        | (static_cast<std::uint32_t>(bytes[pos + 1]) << 8)
+        | static_cast<std::uint32_t>(bytes[pos + 2]);
+    std::uint8_t ftype = bytes[pos + 3];
+    std::uint8_t fflags = bytes[pos + 4];
+    pos += 9;
+    if (flen > 65536u || pos + flen > payload.size()) break;
+    parsed_any_h2 = true;
+
+    const std::uint8_t* fdata = bytes + pos;
+    const std::uint8_t* fend = fdata + flen;
+    pos += flen;
+
+    if (ftype == 0x01u || ftype == 0x09u) {
+      // HEADERS or CONTINUATION
+      std::size_t pad_len = 0;
+      if (ftype == 0x01u && (fflags & 0x08u) != 0) {
+        if (fdata >= fend) continue;
+        pad_len = *fdata++;
+      }
+      if (ftype == 0x01u && (fflags & 0x20u) != 0) {
+        if (fend - fdata < 5) continue;
+        fdata += 5; // skip exclusive + stream dependency + weight
+      }
+      if (pad_len > static_cast<std::size_t>(fend - fdata)) continue;
+      fend -= pad_len;
+      header_block.append(reinterpret_cast<const char*>(fdata), static_cast<std::size_t>(fend - fdata));
+      if ((fflags & 0x04u) != 0) { // END_HEADERS
+        decode_hpack_block(
+            reinterpret_cast<const std::uint8_t*>(header_block.data()),
+            reinterpret_cast<const std::uint8_t*>(header_block.data() + header_block.size()),
+            dyn_table, method, scheme, authority, path, headers);
+        header_block.clear();
+      }
+    } else if (ftype == 0x00u) {
+      // DATA
+      std::size_t pad_len = 0;
+      if ((fflags & 0x08u) != 0) {
+        if (fdata >= fend) continue;
+        pad_len = *fdata++;
+      }
+      if (pad_len > static_cast<std::size_t>(fend - fdata)) continue;
+      fend -= pad_len;
+      if (body.size() < 32768) {
+        std::size_t take = std::min<std::size_t>(static_cast<std::size_t>(fend - fdata), 32768 - body.size());
+        body.append(reinterpret_cast<const char*>(fdata), take);
+      }
+    }
+  }
+
+  if (!header_block.empty()) {
+    decode_hpack_block(
+        reinterpret_cast<const std::uint8_t*>(header_block.data()),
+        reinterpret_cast<const std::uint8_t*>(header_block.data() + header_block.size()),
+        dyn_table, method, scheme, authority, path, headers);
+  }
+  if (!parsed_any_h2) return false;
+
+  std::string full_url;
+  std::string_view auth_sv = !authority.empty() ? std::string_view(authority) : fallback_host;
+  std::string_view sch_sv = !scheme.empty() ? std::string_view(scheme) : std::string_view(is_tls ? "https" : "http");
+  if (!auth_sv.empty()) {
+    full_url = std::string(sch_sv) + "://" + std::string(auth_sv);
+    if (!path.empty()) {
+      if (path.front() != '/') full_url.push_back('/');
+      full_url += path;
+    }
+  } else if (!path.empty()) {
+    std::string low_p = to_lower(path);
+    if (low_p.rfind("/api/webhooks/", 0) == 0) full_url = "https://discord.com" + path;
+    else if (low_p.rfind("/bot", 0) == 0 && path.find(":AA") != std::string::npos) full_url = "https://api.telegram.org" + path;
+  }
+
+  std::string combined = headers;
+  if (!body.empty()) {
+    if (!combined.empty()) combined.push_back('\n');
+    combined += body;
+  }
+  if (!full_url.empty() || !combined.empty()) {
+    out = dg_standalone::core::analyze_http_request(full_url, method, combined, is_tls, layer);
+  }
+  return true;
+}
+
+} // namespace
+
 std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http_payload(
     std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer)
 {
   std::vector<extracted_endpoint> out;
+  if (try_analyze_http2_payload(payload, fallback_host, is_tls, layer, out)) {
+    return out;
+  }
   std::unordered_set<std::string> seen;
 
   auto push_ep = [&](extracted_endpoint ep) {
