@@ -159,22 +159,28 @@ bool has_large_byte_array(std::string_view raw)
 {
   std::size_t count = 0;
   bool in_num = false;
+  bool is_hex = false;
   int digits = 0;
   for (std::size_t i = 0; i < raw.size(); ++i) {
     unsigned char c = static_cast<unsigned char>(raw[i]);
-    if (c >= '0' && c <= '9') {
-      if (!in_num) { in_num = true; digits = 1; }
+    if (in_num && digits == 1 && !is_hex && (c == 'x' || c == 'X') && i > 0 && raw[i - 1] == '0') {
+      is_hex = true;
+      digits = 0;
+    } else if ((c >= '0' && c <= '9') || (is_hex && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))) {
+      if (!in_num) { in_num = true; is_hex = false; digits = 1; }
       else ++digits;
     } else if (c == ',') {
-      if (in_num && digits <= 3) {
+      if (in_num && digits >= 1 && digits <= (is_hex ? 4 : 3)) {
         if (++count >= 32) return true;
       } else {
         count = 0;
       }
       in_num = false;
+      is_hex = false;
       digits = 0;
-    } else if (!std::isspace(c) && !(in_num && digits == 1 && (c == 'x' || c == 'X'))) {
+    } else if (!std::isspace(c)) {
       in_num = false;
+      is_hex = false;
       digits = 0;
       if (c != '{' && c != '}' && c != '(' && c != ')') count = 0;
     }
@@ -182,9 +188,31 @@ bool has_large_byte_array(std::string_view raw)
   return false;
 }
 
+bool has_long_encoded_blob(std::string_view raw, std::string_view lower)
+{
+  if (!contains_any(lower, { "string.byte", "string.char", "table.concat", "bit.bxor", "bit32.bxor", "bxor", "loadstring", "setfenv", "getfenv", "ffi." })) {
+    return false;
+  }
+  std::size_t run = 0;
+  std::size_t non_alpha_sym = 0;
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(raw[i]);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        || c == '+' || c == '/' || c == '=' || c == '_' || c == '-') {
+      ++run;
+      if (c == '+' || c == '=' || (c >= '0' && c <= '9')) ++non_alpha_sym;
+      if (run >= 160 && non_alpha_sym >= 8) return true;
+    } else {
+      run = 0;
+      non_alpha_sym = 0;
+    }
+  }
+  return false;
+}
+
 bool is_packed_vm_script(std::string_view raw, std::string_view lower)
 {
-  if (raw.size() < 6144) return false;
+  if (raw.size() < 4096) return false;
   std::size_t max_line = 0, cur = 0;
   for (char c : raw) {
     if (c == '\n') {
@@ -195,13 +223,15 @@ bool is_packed_vm_script(std::string_view raw, std::string_view lower)
     }
   }
   if (cur > max_line) max_line = cur;
-  if (max_line < 4096) return false;
 
   std::size_t elseif_cnt = 0;
   for (std::size_t p = lower.find("elseif"); p != std::string::npos; p = lower.find("elseif", p + 6)) {
-    if (++elseif_cnt >= 12) return true;
+    if (++elseif_cnt >= 12) break;
   }
-  return contains_any(lower, { "getfenv", "setfenv", "string.char", "string.byte", "newproxy" });
+  bool has_vm_ops = contains_any(lower, { "getfenv", "setfenv", "string.char", "string.byte", "newproxy", "bit.bxor", "bit32.bxor" });
+  if (elseif_cnt >= 12 && has_vm_ops) return true;
+  if (max_line >= 4096 && (elseif_cnt >= 8 || has_vm_ops)) return true;
+  return false;
 }
 
 // ------ Config & Storage Discovery ------
@@ -1838,6 +1868,11 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   }
 
   std::string low = to_lower(combined_text);
+  bool has_dyn_load = has_lua_call_token(low, "loadstring")
+      || has_lua_call_token(low, "load")
+      || has_lua_call_token(low, "dofile")
+      || has_lua_call_token(low, "loadfile")
+      || contains_any(low, { "[\"loadstring\"]", "['loadstring']", "[\"load\"]", "['load']", "= loadstring", "=loadstring" });
   if (!res.is_obfuscated) {
     if (low.find("moonsec") != std::string::npos) { res.is_obfuscated = true; res.obfuscator_hint = "MoonSec"; }
     else if (low.find("luraph") != std::string::npos) { res.is_obfuscated = true; res.obfuscator_hint = "Luraph"; }
@@ -1850,12 +1885,11 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
       res.is_obfuscated = true; res.obfuscator_hint = "Prometheus/VM";
     } else if (low.find("obf-luajit") != std::string::npos || low.find("psu_") != std::string::npos) {
       res.is_obfuscated = true; res.obfuscator_hint = "LuaJIT-Obfuscator";
-    } else if (contains_any(low, { "bit.bxor", "bit32.bxor" })
-               || has_lua_call_token(low, "loadstring")
-               || has_lua_call_token(low, "load")) {
+    } else if (contains_any(low, { "bit.bxor", "bit32.bxor", "ffi.cdef", "ffi.load", "ffi.cast" }) || has_dyn_load) {
       res.is_obfuscated = true; res.obfuscator_hint = "XOR/DynamicLoad";
     } else if (has_heavy_lua_escapes(std::string_view(data, scan_len))
-               || has_large_byte_array(std::string_view(data, scan_len))) {
+               || has_large_byte_array(std::string_view(data, scan_len))
+               || has_long_encoded_blob(std::string_view(data, scan_len), low)) {
       res.is_obfuscated = true; res.obfuscator_hint = "EncodedPayload";
     } else if (is_packed_vm_script(std::string_view(data, scan_len), low)) {
       res.is_obfuscated = true; res.obfuscator_hint = "PackedVM";
@@ -1873,7 +1907,7 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
       "ltn12", "discord.com/api/webhooks", "discordapp.com/api/webhooks",
       "api.telegram.org", "bit.bxor", "bit32.bxor", "ffi.cdef", "ffi.load",
       "ffi.cast", "io.popen", "os.execute", "curl_easy_setopt"
-  }) || has_lua_call_token(low, "loadstring") || has_lua_call_token(low, "load");
+  }) || has_dyn_load;
 
   std::unordered_set<std::string> seen_urls;
   auto collect = [&](std::string_view txt, std::string_view layer_tag) {
