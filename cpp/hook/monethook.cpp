@@ -124,6 +124,7 @@ monethook::detail::hook_result monethook::detail::unhook(void* symbol)
 
 void monethook::library_map::snapshot()
 {
+  std::lock_guard<std::recursive_mutex> lock(mutex());
   auto& map = get();
   map.clear();
   std::ifstream ifs { "/proc/self/maps" };

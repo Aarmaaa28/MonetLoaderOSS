@@ -26,6 +26,7 @@
 #include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -273,9 +274,43 @@ std::vector<elf_lib_entry> collect_loaded_elf_libs()
   dl_iterate_phdr(phdr_cb, &out);
   for (const auto& e : out) seen_paths.insert(e.path);
 
-  monethook::library_map::snapshot();
-  for (const auto& entry : monethook::library_map::get()) {
-    if (seen_paths.count(entry.first) == 0) {
+  struct local_map_span {
+    std::uintptr_t start { 0 };
+    std::uintptr_t end { 0 };
+    bool readable_base { false };
+    bool has_exec { false };
+  };
+  std::unordered_map<std::string, local_map_span> local_maps;
+  if (std::ifstream ifs { "/proc/self/maps" }; ifs) {
+    std::string line;
+    while (std::getline(ifs, line)) {
+      std::istringstream iss { line };
+      std::uintptr_t seg_start = 0, seg_end = 0, seg_off = 0;
+      char sep = 0, c_r = 0, c_w = 0, c_x = 0, c_s = 0;
+      std::uint16_t d1 = 0, d2 = 0;
+      std::uint64_t inode = 0;
+      std::string path;
+      if (!(iss >> std::hex >> seg_start >> sep >> seg_end >> c_r >> c_w >> c_x >> c_s
+          >> seg_off >> d1 >> sep >> d2 >> std::dec >> inode >> std::ws)) {
+        continue;
+      }
+      std::getline(iss, path);
+      if (path.empty() || path.front() != '/' || seen_paths.count(path) > 0) continue;
+      auto it = local_maps.find(path);
+      if (it == local_maps.end()) {
+        local_maps.emplace(std::move(path), local_map_span { seg_start, seg_end, c_r == 'r', c_x == 'x' });
+      } else {
+        if (seg_start < it->second.start) {
+          it->second.start = seg_start;
+          it->second.readable_base = (c_r == 'r');
+        }
+        if (seg_end > it->second.end) it->second.end = seg_end;
+        if (c_x == 'x') it->second.has_exec = true;
+      }
+    }
+  }
+  for (const auto& entry : local_maps) {
+    if (entry.second.readable_base && entry.second.has_exec && entry.second.end > entry.second.start) {
       elf_lib_entry e;
       e.path = entry.first;
       e.base = entry.second.start;
@@ -3052,6 +3087,8 @@ bool detect_builtin_monetloader_guard()
 
 bool try_hook_luajit()
 {
+  static std::mutex g_luajit_hook_mutex;
+  std::lock_guard<std::mutex> luajit_lock(g_luajit_hook_mutex);
   if (g_luajit_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_luajit()) return false;
 
   static std::atomic<bool> logged_missing_luajit { false };
@@ -3698,6 +3735,8 @@ int h_connect(int fd, const struct sockaddr* addr, socklen_t addrlen)
 void try_hook_native_net()
 {
   if (!dg_standalone::core::hook_native_network()) return;
+  static std::mutex g_native_net_mutex;
+  std::lock_guard<std::mutex> net_lock(g_native_net_mutex);
 
   if (!g_native_net_hooked.load(std::memory_order_acquire)) {
     void* h = dlopen("libc.so", RTLD_LAZY | RTLD_NOLOAD);
@@ -3965,6 +4004,8 @@ void* h_samp_netgame_ctor(char* self, const char* addr, int port, const char* ni
 
 bool try_hook_samp()
 {
+  static std::mutex g_samp_hook_mutex;
+  std::lock_guard<std::mutex> samp_lock(g_samp_hook_mutex);
   if (g_samp_hooked.load(std::memory_order_acquire) || !dg_standalone::core::hook_samp()) return false;
   RakNet::StringCompressor::AddReference();
 
@@ -3998,16 +4039,19 @@ bool try_hook_samp()
     }
   }
 
-  monethook::library_map::snapshot();
   std::string samp_path;
-  for (const auto& e : monethook::library_map::get()) {
-    std::string l = to_lower(e.first);
-    if ((!samp_name.empty() && l.find(samp_name) != std::string::npos) || l.find("libsamp") != std::string::npos
-        || l.find("libsampmobile") != std::string::npos || l.find("libarizona") != std::string::npos) {
-      samp_path = e.first;
-      g_samp_start = e.second.start;
-      g_samp_end = e.second.end;
-      break;
+  {
+    std::lock_guard<std::recursive_mutex> lib_lock(monethook::library_map::mutex());
+    monethook::library_map::snapshot();
+    for (const auto& e : monethook::library_map::get()) {
+      std::string l = to_lower(e.first);
+      if ((!samp_name.empty() && l.find(samp_name) != std::string::npos) || l.find("libsamp") != std::string::npos
+          || l.find("libsampmobile") != std::string::npos || l.find("libarizona") != std::string::npos) {
+        samp_path = e.first;
+        g_samp_start = e.second.start;
+        g_samp_end = e.second.end;
+        break;
+      }
     }
   }
   if (samp_path.empty()) return amlsamp_ok;
