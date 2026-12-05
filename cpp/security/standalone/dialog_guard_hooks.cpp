@@ -544,20 +544,50 @@ pending_effil_parent pop_effil_pending_parent()
   return {};
 }
 
+int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
+std::string read_script_info_label(lua_State* L, int idx);
+
+std::string resolve_this_script_label(lua_State* L)
+{
+  if (!L || !has_lua_wrap_api()) return {};
+  if (g_lua.checkstack) g_lua.checkstack(L, 4);
+  int saved_top = g_lua.gettop(L);
+  std::string resolved;
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION && call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top) {
+    resolved = read_script_info_label(L, g_lua.gettop(L));
+  }
+  g_lua.settop(L, saved_top);
+  if (!resolved.empty()) {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    g_guarded_states[L] = resolved;
+    g_script_states[resolved] = L;
+    g_script_states["@" + resolved] = L;
+  }
+  return resolved;
+}
+
 std::string get_state_label(lua_State* L)
 {
   if (!L) return "unknown";
-  std::lock_guard<std::mutex> lock(g_states_mutex);
-  lua_State* cur = L;
   std::string fallback;
-  for (int hop = 0; hop < 8 && cur; ++hop) {
-    if (auto it = g_guarded_states.find(cur); it != g_guarded_states.end()) {
-      if (!is_generic_state_label(it->second)) return it->second;
-      if (fallback.empty()) fallback = it->second;
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    lua_State* cur = L;
+    for (int hop = 0; hop < 8 && cur; ++hop) {
+      if (auto it = g_guarded_states.find(cur); it != g_guarded_states.end()) {
+        if (!is_generic_state_label(it->second)) return it->second;
+        if (fallback.empty()) fallback = it->second;
+      }
+      auto pit = g_effil_parent.find(cur);
+      if (pit == g_effil_parent.end()) break;
+      cur = pit->second;
     }
-    auto pit = g_effil_parent.find(cur);
-    if (pit == g_effil_parent.end()) break;
-    cur = pit->second;
+  }
+  if (!g_in_lua_guard && has_lua_wrap_api()) {
+    scope_bool_guard guard(g_in_lua_guard);
+    std::string resolved = resolve_this_script_label(L);
+    if (!resolved.empty()) return resolved;
   }
   if (!fallback.empty()) return fallback;
   char buf[32];
@@ -656,26 +686,51 @@ int call_orig_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* 
   return 2;
 }
 
+bool is_samp_ready_lua(lua_State* L, int saved_top)
+{
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "isSampAvailable");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+    bool ready = (call_orig_pcall(L, 0, 1, 0) == LUA_OK && g_lua.gettop(L) > saved_top && g_lua.toboolean(L, -1) != 0);
+    g_lua.settop(L, saved_top);
+    return ready;
+  }
+  g_lua.settop(L, saved_top);
+  return true;
+}
+
+bool find_chat_sender_lua(lua_State* L, int saved_top)
+{
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "sendSampMessage");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) return true;
+  g_lua.settop(L, saved_top);
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "sampAddChatMessage");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) return true;
+  g_lua.settop(L, saved_top);
+  return false;
+}
+
 void flush_pending_samp_messages(lua_State* L)
 {
   if (!L || g_in_lua_guard || !has_lua_wrap_api() || !dg_standalone::core::has_pending_samp_messages()) return;
   scope_bool_guard guard(g_in_lua_guard);
   int saved_top = g_lua.gettop(L);
   if (g_lua.checkstack) g_lua.checkstack(L, 6);
-  g_lua.getfield(L, LUA_GLOBALSINDEX, "sampAddChatMessage");
-  if (g_lua.type(L, -1) != LUA_TFUNCTION) {
-    g_lua.settop(L, saved_top);
-    return;
-  }
-  int fn_idx = g_lua.gettop(L);
-  std::uint32_t color_rgb = 0xFFAA00u;
-  std::string msg;
-  while (dg_standalone::core::pop_samp_message(color_rgb, msg)) {
-    g_lua.pushvalue(L, fn_idx);
-    g_lua.pushlstring(L, msg.data(), msg.size());
-    g_lua.pushinteger(L, static_cast<lua_Integer>(color_rgb));
-    call_orig_pcall(L, 2, 0, 0);
-    g_lua.settop(L, fn_idx);
+
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
+  bool is_script_state = (g_lua.type(L, -1) == LUA_TFUNCTION);
+  g_lua.settop(L, saved_top);
+
+  if (is_script_state && is_samp_ready_lua(L, saved_top) && find_chat_sender_lua(L, saved_top)) {
+    int fn_idx = g_lua.gettop(L);
+    std::uint32_t color_rgb = 0xFFAA00u;
+    std::string msg;
+    while (dg_standalone::core::pop_samp_message(color_rgb, msg)) {
+      g_lua.pushvalue(L, fn_idx);
+      g_lua.pushlstring(L, msg.data(), msg.size());
+      g_lua.pushinteger(L, static_cast<lua_Integer>(color_rgb & 0xFFFFFFu));
+      call_orig_pcall(L, 2, 0, 0);
+      g_lua.settop(L, fn_idx);
+    }
   }
   g_lua.settop(L, saved_top);
 }
@@ -1142,19 +1197,32 @@ int lua_dg_addEventHandler(lua_State* L)
   return g_lua.gettop(L) - nargs;
 }
 
+bool is_http_fn_wrapped(lua_State* L, int fn_idx);
+bool wrap_http_fn_to_top(lua_State* L, int fn_idx);
+
 int lua_dg_global_newindex(lua_State* L)
 {
   if (g_lua.type(L, 2) == LUA_TSTRING && g_lua.type(L, 3) == LUA_TFUNCTION) {
     size_t len = 0;
     const char* key = g_lua.tolstring(L, 2, &len);
     std::string_view ksv = key ? std::string_view(key, len) : std::string_view {};
+    if ((ksv == "asyncHttpRequest" || ksv == "downloadUrlToFile") && !is_http_fn_wrapped(L, 3)) {
+      if (wrap_http_fn_to_top(L, 3)) {
+        g_lua.pushvalue(L, 2);
+        g_lua.pushvalue(L, -2);
+        g_lua.rawset(L, 1);
+        g_lua.settop(L, 3);
+        return 0;
+      }
+    }
     lua_CFunction wrapper = nullptr;
     if (ksv == "onSendRpc") wrapper = lua_dg_onSendRpc_wrapper;
     else if (ksv == "onReceiveRpc") wrapper = lua_dg_onReceiveRpc_wrapper;
     else if (ksv == "sampHasDialogRespond") wrapper = lua_dg_sampHasDialogRespond;
     else if (ksv == "sampSetDialogClientside") wrapper = lua_dg_sampSetDialogClientside;
-    else if (ksv == "sampGetDialogText" || ksv == "sampGetDialogCaption") wrapper = lua_dg_sampGetDialogString_blocked;
-    else if (ksv == "sampSendDialogResponse") wrapper = lua_dg_sampSendDialogResponse;
+    else if (ksv == "sampGetDialogText" || ksv == "sampGetDialogCaption" || ksv == "sampGetCurrentDialogEditboxText") {
+      wrapper = lua_dg_sampGetDialogString_blocked;
+    } else if (ksv == "sampSendDialogResponse") wrapper = lua_dg_sampSendDialogResponse;
     else if (ksv == "raknetSendRpc" || ksv == "raknetSendRpcEx") wrapper = lua_dg_onSendRpc_wrapper;
 
     if (wrapper && (!g_lua.tocfunction || g_lua.tocfunction(L, 3) != wrapper)) {
@@ -3282,7 +3350,7 @@ void wrap_package_loaders(lua_State* L)
       for (const char* mod : {
           "requests", "ssl.https", "ssl", "ssl.core",
           "socket.http", "socket", "socket.core",
-          "copas", "copas.http", "ltn12", "effil", "samp.events"
+          "copas", "copas.http", "http.request", "ltn12", "effil", "samp.events"
       }) {
         g_lua.getfield(L, loaded_idx, mod);
         if (g_lua.type(L, -1) != LUA_TNIL) {
@@ -3311,6 +3379,16 @@ void install_lua_library_hooks(lua_State* L)
     g_lua.setfield(L, LUA_GLOBALSINDEX, "require");
   }
   g_lua.settop(L, saved);
+
+  for (const char* ghttp : { "asyncHttpRequest", "downloadUrlToFile" }) {
+    g_lua.getfield(L, LUA_GLOBALSINDEX, ghttp);
+    if (g_lua.type(L, -1) == LUA_TFUNCTION && !is_http_fn_wrapped(L, -1)) {
+      if (wrap_http_fn_to_top(L, saved + 1)) {
+        g_lua.setfield(L, LUA_GLOBALSINDEX, ghttp);
+      }
+    }
+    g_lua.settop(L, saved);
+  }
 
   wrap_package_loaders(L);
   patch_socket_metatables(L);
@@ -3398,7 +3476,7 @@ void install_lua_guards(lua_State* L, std::string_view label, bool from_chunk_lo
 
   int saved_top = 0;
   std::string resolved_label = clean_label;
-  bool has_ev = false, has_dlg = false, is_trusted_or_lib = false;
+  bool has_this_script = false, has_ev = false, has_dlg = false, is_trusted_or_lib = false;
   bool is_effil_child = false;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -3411,6 +3489,7 @@ void install_lua_guards(lua_State* L, std::string_view label, bool from_chunk_lo
 
     g_lua.getfield(L, LUA_GLOBALSINDEX, "thisScript");
     if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+      has_this_script = true;
       g_lua.getfield(L, LUA_REGISTRYINDEX, "__dg_thisScript");
       bool has_backup = (g_lua.type(L, -1) == LUA_TFUNCTION);
       g_lua.settop(L, saved_top + 1);
@@ -3478,11 +3557,14 @@ void install_lua_guards(lua_State* L, std::string_view label, bool from_chunk_lo
         wrap_global("sampSetDialogClientside", lua_dg_sampSetDialogClientside);
         wrap_global("sampGetDialogText", lua_dg_sampGetDialogString_blocked);
         wrap_global("sampGetDialogCaption", lua_dg_sampGetDialogString_blocked);
+        wrap_global("sampGetCurrentDialogEditboxText", lua_dg_sampGetDialogString_blocked);
         wrap_global("sampSendDialogResponse", lua_dg_sampSendDialogResponse);
         wrap_global("raknetSendRpc", lua_dg_onSendRpc_wrapper);
         wrap_global("raknetSendRpcEx", lua_dg_onSendRpc_wrapper);
         wrap_global("addEventHandler", lua_dg_addEventHandler);
+      }
 
+      if (has_this_script || has_ev || has_dlg) {
         if (g_lua.getmetatable(L, LUA_GLOBALSINDEX) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
           g_lua.getfield(L, -1, "__newindex");
           if (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != lua_dg_global_newindex) {
@@ -3525,7 +3607,8 @@ void install_lua_guards(lua_State* L, std::string_view label, bool from_chunk_lo
     g_lua.settop(L, base);
   }
 
-  bool ready_to_finalize = ((has_ev || has_dlg) && has_pkg_loader) || (is_effil_child && from_chunk_load && has_pkg_loader);
+  bool ready_to_finalize = ((has_this_script || has_ev || has_dlg) && has_pkg_loader)
+      || (is_effil_child && from_chunk_load && has_pkg_loader);
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
     if (!ready_to_finalize && ++g_early_probe_count[L] >= 32) {
