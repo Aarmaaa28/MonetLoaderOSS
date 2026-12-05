@@ -1200,12 +1200,9 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   const auto* bytes = reinterpret_cast<const unsigned char*>(data);
   res.is_bytecode = (scan_len >= 3 && bytes[0] == 0x1B && bytes[1] == 'L' && bytes[2] == 'J')
       || (scan_len >= 4 && bytes[0] == 0x1B && bytes[1] == 'L' && bytes[2] == 'u' && bytes[3] == 'a');
-  if (res.is_bytecode) {
-    return res;
-  }
 
   std::unordered_set<std::string> seen_urls;
-  for (auto& ep : extract_endpoints(std::string_view(data, scan_len), "plaintext")) {
+  for (auto& ep : extract_endpoints(std::string_view(data, scan_len), res.is_bytecode ? "bytecode" : "plaintext")) {
     if (seen_urls.insert(ep.url).second) res.endpoints.push_back(std::move(ep));
   }
 
