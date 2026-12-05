@@ -198,13 +198,15 @@ void* elf_resolve_symbol_mem(const elf_lib_entry& lib, const char* sym_name)
   const char* strtab = reinterpret_cast<const char*>(strtab_addr);
   std::size_t str_limit = (strsz > 0) ? strsz : (max_end - strtab_addr);
 
+  const std::size_t sym_len = std::strlen(sym_name);
   auto check_sym = [&](std::uint32_t idx) -> void* {
     std::uintptr_t saddr = symtab_addr + static_cast<std::uintptr_t>(idx) * syment;
     if (saddr + sizeof(ElfW(Sym)) > max_end) return nullptr;
     const auto* sym = reinterpret_cast<const ElfW(Sym)*>(saddr);
     if (sym->st_name >= str_limit || sym->st_shndx == SHN_UNDEF || sym->st_value == 0) return nullptr;
     if ((sym->st_info & 0xfu) == 10u) return nullptr; // Skip STT_GNU_IFUNC resolver stubs
-    if (std::strncmp(strtab + sym->st_name, sym_name, str_limit - sym->st_name) == 0) {
+    if (sym_len < (str_limit - sym->st_name)
+        && std::strncmp(strtab + sym->st_name, sym_name, str_limit - sym->st_name) == 0) {
       return reinterpret_cast<void*>(static_cast<std::uintptr_t>(load_bias + sym->st_value));
     }
     return nullptr;
@@ -665,7 +667,27 @@ void queue_state_unload(lua_State* L)
   g_has_pending_unloads.store(!g_pending_unload_states.empty(), std::memory_order_release);
 }
 
+struct memory_reader_ctx {
+  const char* data;
+  std::size_t len;
+  bool done;
+};
+
+const char* memory_lua_reader(lua_State*, void* ud, size_t* sz)
+{
+  auto* ctx = static_cast<memory_reader_ctx*>(ud);
+  if (!ctx || ctx->done) {
+    if (sz) *sz = 0;
+    return nullptr;
+  }
+  ctx->done = true;
+  if (sz) *sz = ctx->len;
+  return ctx->data;
+}
+
 monethook::hook<int(lua_State*, int, int, int)> o_lua_pcall;
+monethook::hook<int(lua_State*, lua_Reader, void*, const char*, const char*)> o_lua_loadx;
+monethook::hook<int(lua_State*, lua_Reader, void*, const char*)> o_lua_load;
 monethook::hook<int(lua_State*, const char*, size_t, const char*, const char*)> o_luaL_loadbufferx;
 monethook::hook<int(lua_State*, const char*, size_t, const char*)> o_luaL_loadbuffer;
 
@@ -682,6 +704,22 @@ int call_orig_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* 
   if (o_luaL_loadbuffer.applied()) return o_luaL_loadbuffer(L, buff, sz, name);
   if (g_lua.loadbufferx) return g_lua.loadbufferx(L, buff, sz, name, nullptr);
   if (g_lua.loadbuffer) return g_lua.loadbuffer(L, buff, sz, name);
+  if (o_lua_loadx.applied()) {
+    memory_reader_ctx ctx { buff, sz, false };
+    return o_lua_loadx(L, memory_lua_reader, &ctx, name, nullptr);
+  }
+  if (o_lua_load.applied()) {
+    memory_reader_ctx ctx { buff, sz, false };
+    return o_lua_load(L, memory_lua_reader, &ctx, name);
+  }
+  if (g_lua.loadx) {
+    memory_reader_ctx ctx { buff, sz, false };
+    return g_lua.loadx(L, memory_lua_reader, &ctx, name, nullptr);
+  }
+  if (g_lua.load) {
+    memory_reader_ctx ctx { buff, sz, false };
+    return g_lua.load(L, memory_lua_reader, &ctx, name);
+  }
   return 2;
 }
 
@@ -1337,6 +1375,7 @@ void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::st
 
   if (g_lua.rawgeti) {
     std::string joined;
+    bool joined_complete_url = false;
     for (int arr_i = 1; arr_i <= 64; ++arr_i) {
       g_lua.rawgeti(L, abs_idx, arr_i);
       int elem_t = g_lua.type(L, -1);
@@ -1344,10 +1383,24 @@ void collect_lua_http_arg(lua_State* L, int idx, int depth, int& budget, std::st
         g_lua.settop(L, base);
         break;
       }
-      if (elem_t == LUA_TSTRING && joined.size() < 16384) {
+      if (elem_t == LUA_TSTRING) {
         size_t elen = 0;
         const char* es = g_lua.tolstring(L, -1, &elen);
-        if (es && elen > 0) joined.append(es, std::min<std::size_t>(elen, 16384 - joined.size()));
+        if (es && elen > 0) {
+          std::string_view esv(es, elen);
+          std::string_view trimmed = esv;
+          while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) trimmed.remove_prefix(1);
+          bool is_full_url = has_http_scheme_ci(trimmed) && trimmed.find('/', 8) != std::string_view::npos;
+          if (url_out.empty() && is_full_url) {
+            url_out.assign(trimmed.substr(0, std::min<std::size_t>(trimmed.size(), 4096)));
+            joined_complete_url = true;
+          } else {
+            append_capped(payload_out, esv);
+          }
+          if (!joined_complete_url && joined.size() < 16384) {
+            joined.append(es, std::min<std::size_t>(elen, 16384 - joined.size()));
+          }
+        }
       } else if (arr_i <= 2) {
         collect_lua_http_arg(L, -1, depth + 1, budget, url_out, method_out, payload_out);
       }
@@ -2475,7 +2528,10 @@ void mark_http_fn_wrapped(lua_State* L, int fn_idx)
 
 bool push_http_wrap_factory(lua_State* L)
 {
-  if (!L || !g_lua.rawget || (g_lua.loadbuffer == nullptr && g_lua.loadbufferx == nullptr)) return false;
+  if (!L || !g_lua.rawget
+      || (g_lua.loadbuffer == nullptr && g_lua.loadbufferx == nullptr && g_lua.loadx == nullptr && g_lua.load == nullptr)) {
+    return false;
+  }
   int base = g_lua.gettop(L);
   g_lua.getfield(L, LUA_REGISTRYINDEX, "_DG_HTTP_WRAP_FACTORY");
   if (g_lua.type(L, -1) == LUA_TFUNCTION) return true;
@@ -2521,14 +2577,17 @@ void wrap_http_module_table(lua_State* L, int tbl_idx, std::string_view mod_lowe
   if (!L || depth > 2 || g_lua.type(L, tbl_idx) != LUA_TTABLE) return;
   if (tbl_idx < 0) tbl_idx = g_lua.gettop(L) + tbl_idx + 1;
   int saved_top = g_lua.gettop(L);
+  bool has_mt = (g_lua.getmetatable(L, tbl_idx) != 0);
+  g_lua.settop(L, saved_top);
 
   auto read_tbl_field = [&](int tidx, const char* k) {
     if (g_lua.rawget) {
       g_lua.pushstring(L, k);
       g_lua.rawget(L, tidx);
-    } else {
-      g_lua.getfield(L, tidx, k);
+      if (g_lua.type(L, -1) != LUA_TNIL || !has_mt || tidx != tbl_idx) return;
+      g_lua.settop(L, saved_top);
     }
+    g_lua.getfield(L, tidx, k);
   };
   auto write_tbl_field = [&](int tidx, const char* k, int val_idx) {
     if (val_idx < 0) val_idx = g_lua.gettop(L) + val_idx + 1;
@@ -3368,6 +3427,35 @@ void wrap_package_loaders(lua_State* L)
         }
         g_lua.settop(L, loaded_idx);
       }
+      if (g_lua.next) {
+        if (g_lua.checkstack) g_lua.checkstack(L, 4);
+        g_lua.pushnil(L);
+        for (int iter = 0; iter < 256 && g_lua.next(L, loaded_idx) != 0; ++iter) {
+          int val_idx = g_lua.gettop(L);
+          int key_idx = val_idx - 1;
+          if (g_lua.type(L, key_idx) == LUA_TSTRING) {
+            size_t klen = 0;
+            const char* ks = g_lua.tolstring(L, key_idx, &klen);
+            if (ks && klen > 0) {
+              std::string mod_orig(ks, klen);
+              std::string mod_lower = to_lower(mod_orig);
+              int vt = g_lua.type(L, val_idx);
+              if (may_be_http_mod_name(mod_lower) || mod_lower == "effil" || mod_lower == "lib.effil"
+                  || mod_lower == "ltn12" || mod_lower == "lib.ltn12"
+                  || mod_lower == "samp.events" || mod_lower == "lib.samp.events"
+                  || (vt == LUA_TTABLE && table_looks_like_http_mod(L, val_idx))) {
+                bool wh = false;
+                if (wrap_loaded_module_slot(L, val_idx, mod_lower, wh) && g_lua.type(L, val_idx) == LUA_TFUNCTION) {
+                  g_lua.pushlstring(L, mod_orig.data(), mod_orig.size());
+                  g_lua.pushvalue(L, val_idx);
+                  g_lua.rawset(L, loaded_idx);
+                }
+              }
+            }
+          }
+          g_lua.settop(L, key_idx);
+        }
+      }
     }
   }
   g_lua.settop(L, saved);
@@ -3527,11 +3615,11 @@ void install_lua_guards(lua_State* L, std::string_view label, bool from_chunk_lo
       }
     }
 
+    install_lua_library_hooks(L);
+
     if (dg_standalone::core::is_lib_path(resolved_label) || dg_standalone::core::is_chunk_trusted(resolved_label, "")) {
       is_trusted_or_lib = true;
     } else {
-      install_lua_library_hooks(L);
-
       g_lua.getfield(L, LUA_GLOBALSINDEX, "addEventHandler");
       has_ev = (g_lua.type(L, -1) == LUA_TFUNCTION);
       g_lua.settop(L, saved_top);
@@ -3650,24 +3738,6 @@ std::string resolve_chunk_label(const char* chunkname, const char* buff, size_t 
   return "<buffer>";
 }
 
-struct memory_reader_ctx {
-  const char* data;
-  std::size_t len;
-  bool done;
-};
-
-const char* memory_lua_reader(lua_State*, void* ud, size_t* sz)
-{
-  auto* ctx = static_cast<memory_reader_ctx*>(ud);
-  if (!ctx || ctx->done) {
-    if (sz) *sz = 0;
-    return nullptr;
-  }
-  ctx->done = true;
-  if (sz) *sz = ctx->len;
-  return ctx->data;
-}
-
 std::string drain_lua_reader(lua_State* L, lua_Reader reader, void* data)
 {
   std::string buf;
@@ -3725,7 +3795,6 @@ void post_load_chunk_guard(lua_State* L, std::string_view label, const std::stri
   }
 }
 
-monethook::hook<int(lua_State*, lua_Reader, void*, const char*, const char*)> o_lua_loadx;
 int h_lua_loadx(lua_State* L, lua_Reader reader, void* data, const char* chunkname, const char* mode)
 {
   if (g_load_depth > 0 || !reader) return o_lua_loadx(L, reader, data, chunkname, mode);
@@ -3740,7 +3809,6 @@ int h_lua_loadx(lua_State* L, lua_Reader reader, void* data, const char* chunkna
   return st;
 }
 
-monethook::hook<int(lua_State*, lua_Reader, void*, const char*)> o_lua_load;
 int h_lua_load(lua_State* L, lua_Reader reader, void* data, const char* chunkname)
 {
   if (g_load_depth > 0 || !reader) return o_lua_load(L, reader, data, chunkname);
@@ -4097,7 +4165,8 @@ bool try_hook_luajit()
         o_luaL_loadfilex = { reinterpret_cast<std::uintptr_t>(g_lua.loadfilex), h_luaL_loadfilex };
         if (hook_ok(o_luaL_loadfilex.apply())) any_hooked = true;
       }
-      if (g_lua.loadfile && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadfile))) {
+      if (!o_luaL_loadfilex.applied() && !o_lua_loadx.applied() && !o_lua_load.applied()
+          && g_lua.loadfile && mark_addr_hooked(reinterpret_cast<std::uintptr_t>(g_lua.loadfile))) {
         o_luaL_loadfile = { reinterpret_cast<std::uintptr_t>(g_lua.loadfile), h_luaL_loadfile };
         if (hook_ok(o_luaL_loadfile.apply())) any_hooked = true;
       }
@@ -4601,13 +4670,13 @@ void watcher_loop()
 {
   dg_standalone::core::init();
 
-  try_hook_native_net();
   if (detect_builtin_monetloader_guard()) {
     g_deferred_builtin.store(true, std::memory_order_release);
-  } else {
-    try_hook_luajit();
-    try_hook_samp();
+    dg_standalone::core::log_info("Detected built-in MonetLoader DialogGuard; still attaching runtime telemetry hooks");
   }
+  try_hook_luajit();
+  try_hook_samp();
+  try_hook_native_net();
 
   dg_standalone::core::scan_disk_scripts();
 
@@ -4616,17 +4685,15 @@ void watcher_loop()
     cv_lock.unlock();
     if (!g_deferred_builtin.load(std::memory_order_acquire) && detect_builtin_monetloader_guard()) {
       g_deferred_builtin.store(true, std::memory_order_release);
-      dg_standalone::core::log_info("Built-in guard already active; keeping native network hooks active");
+      dg_standalone::core::log_info("Detected built-in MonetLoader DialogGuard; still attaching runtime telemetry hooks");
     }
-    if (!g_deferred_builtin.load(std::memory_order_acquire)) {
-      if (!g_luajit_hooked.load(std::memory_order_acquire)) try_hook_luajit();
-      if (!g_samp_hooked.load(std::memory_order_acquire)) try_hook_samp();
-    }
+    if (!g_luajit_hooked.load(std::memory_order_acquire)) try_hook_luajit();
+    if (!g_samp_hooked.load(std::memory_order_acquire)) try_hook_samp();
     if ((i % 20) == 0 || !g_native_net_hooked.load(std::memory_order_acquire)) {
       try_hook_native_net();
     }
 
-    int wait_ms = (!g_deferred_builtin.load(std::memory_order_acquire) && !g_luajit_hooked.load(std::memory_order_acquire) && i < 200)
+    int wait_ms = (!g_luajit_hooked.load(std::memory_order_acquire) && i < 200)
         ? 10
         : (i < 100 ? 50 : 250);
     cv_lock.lock();
