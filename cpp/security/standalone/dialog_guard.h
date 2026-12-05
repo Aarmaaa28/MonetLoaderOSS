@@ -25,11 +25,7 @@ enum class guard_action : int {
 enum class endpoint_kind : int {
   generic_http = 0,
   discord_webhook = 1,
-  telegram_bot_api = 2,
-  slack_webhook = 3,
-  teams_webhook = 4,
-  relay_or_tunnel = 5,
-  suspicious_ip_or_panel = 6
+  telegram_bot_api = 2
 };
 
 struct extracted_endpoint {

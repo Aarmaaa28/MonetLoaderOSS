@@ -113,13 +113,13 @@ bool is_url_char(unsigned char c)
 bool is_high_signal(std::string_view lower)
 {
   return contains_any(lower, {
-      "http://", "https://", "discord.com", "discordapp.com", "api.telegram.org",
-      "/api/webhooks", "hooks.slack.com", "webhook.site", "webhook", "onsendrpc",
-      "onsenddialogresponse", "samphasdialogrespond", "sampget", "sampsend",
-      "sendmessage", "asynchttprequest", "downloadurltofile", "socket.http",
-      "socket.connect", "ssl.https", "ssl.wrap", "requests", "loadstring",
-      "workers.dev", "supabase.co", "lewisakura.moe", "hyra.io", "pastebin.com",
-      "ngrok", "trycloudflare", "telegram.org"
+      "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com",
+      "api.telegram.org", "/api/webhooks", "/webhooks/", "lewisakura.moe",
+      "lewisakura.dev", "hyra.io", "onsendrpc", "onsenddialogresponse",
+      "onshowdialog", "samphasdialogrespond", "sampget", "sampsend",
+      "sendmessage", "senddocument", "asynchttprequest", "downloadurltofile",
+      "socket.http", "socket.connect", "ssl.https", "ssl.wrap", "requests",
+      "copas", "loadstring"
   });
 }
 
@@ -903,11 +903,321 @@ void extract_luajit_bytecode_strings(const unsigned char* p, std::size_t len, st
   if (cur.size() >= 6) add_str(std::move(cur));
 }
 
+struct lua_num_parser {
+  std::string_view s;
+  std::size_t pos { 0 };
+  int depth { 0 };
+
+  void skip_ws()
+  {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+  }
+
+  bool parse_number(__int128& out)
+  {
+    skip_ws();
+    if (pos >= s.size()) return false;
+    std::size_t start = pos;
+    if (pos + 2 <= s.size() && s[pos] == '0' && (s[pos + 1] == 'b' || s[pos + 1] == 'B')) {
+      pos += 2;
+      if (pos >= s.size() || (s[pos] != '0' && s[pos] != '1')) return false;
+      __int128 v = 0;
+      while (pos < s.size() && (s[pos] == '0' || s[pos] == '1')) {
+        v = (v << 1) | (s[pos] - '0');
+        if (v > 0x7fffffffffffffffLL) return false;
+        ++pos;
+      }
+      out = v;
+      return true;
+    }
+    if (pos + 2 <= s.size() && s[pos] == '0' && (s[pos + 1] == 'x' || s[pos + 1] == 'X')) {
+      pos += 2;
+      if (pos >= s.size() || hex_val(s[pos]) < 0) return false;
+      __int128 v = 0;
+      while (pos < s.size() && hex_val(s[pos]) >= 0) {
+        v = (v << 4) | hex_val(s[pos]);
+        if (v > 0x7fffffffffffffffLL) return false;
+        ++pos;
+      }
+      out = v;
+      return true;
+    }
+    if (s[pos] < '0' || s[pos] > '9') return false;
+    while (pos < s.size() && ((s[pos] >= '0' && s[pos] <= '9') || s[pos] == '.')) ++pos;
+    if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+      ++pos;
+      if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) ++pos;
+      if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+      while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') ++pos;
+    }
+    std::string tok(s.substr(start, pos - start));
+    if (tok.find('.') != std::string::npos || tok.find('e') != std::string::npos || tok.find('E') != std::string::npos) {
+      char* end = nullptr;
+      double dv = std::strtod(tok.c_str(), &end);
+      if (!end || *end != '\0' || dv < -9e15 || dv > 9e15) return false;
+      long long lv = static_cast<long long>(dv);
+      if (static_cast<double>(lv) != dv) return false;
+      out = lv;
+      return true;
+    }
+    char* end = nullptr;
+    long long lv = std::strtoll(tok.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    out = lv;
+    return true;
+  }
+
+  bool parse_primary(__int128& out)
+  {
+    skip_ws();
+    if (pos < s.size() && s[pos] == '(') {
+      if (++depth > 32) return false;
+      ++pos;
+      bool ok = parse_expr(out);
+      --depth;
+      if (!ok) return false;
+      skip_ws();
+      if (pos >= s.size() || s[pos] != ')') return false;
+      ++pos;
+      return true;
+    }
+    return parse_number(out);
+  }
+
+  bool parse_unary(__int128& out)
+  {
+    skip_ws();
+    if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+      char op = s[pos++];
+      if (++depth > 32) return false;
+      bool ok = parse_unary(out);
+      --depth;
+      if (!ok) return false;
+      if (op == '-') out = -out;
+      return true;
+    }
+    return parse_primary(out);
+  }
+
+  bool parse_term(__int128& out)
+  {
+    if (!parse_unary(out)) return false;
+    for (;;) {
+      skip_ws();
+      if (pos >= s.size() || (s[pos] != '*' && s[pos] != '%')) break;
+      char op = s[pos++];
+      __int128 rhs = 0;
+      if (!parse_unary(rhs)) return false;
+      if (op == '*') {
+        out *= rhs;
+      } else {
+        if (rhs == 0) return false;
+        __int128 r = out % rhs;
+        if (r != 0 && ((r < 0) != (rhs < 0))) r += rhs;
+        out = r;
+      }
+      if (out > 0x7fffffffffffffffLL || out < -0x7fffffffffffffffLL) return false;
+    }
+    return true;
+  }
+
+  bool parse_expr(__int128& out)
+  {
+    if (!parse_term(out)) return false;
+    for (;;) {
+      skip_ws();
+      if (pos >= s.size() || (s[pos] != '+' && s[pos] != '-')) break;
+      char op = s[pos++];
+      __int128 rhs = 0;
+      if (!parse_term(rhs)) return false;
+      out = (op == '+') ? (out + rhs) : (out - rhs);
+      if (out > 0x7fffffffffffffffLL || out < -0x7fffffffffffffffLL) return false;
+    }
+    return true;
+  }
+};
+
+bool eval_lua_num_expr(std::string_view expr, long long& out)
+{
+  if (expr.empty() || expr.size() > 512) return false;
+  lua_num_parser p { expr, 0, 0 };
+  __int128 v = 0;
+  if (!p.parse_expr(v)) return false;
+  p.skip_ws();
+  if (p.pos != expr.size()) return false;
+  out = static_cast<long long>(v);
+  return true;
+}
+
+struct prometheus_lookup_table {
+  int base { 0 }; // 64 or 85
+  std::array<int, 256> map {};
+};
+
+void extract_prometheus_tables(std::string_view input, std::vector<prometheus_lookup_table>& out)
+{
+  if (input.size() < 200 || input.find('[') == std::string_view::npos) return;
+
+  for (std::size_t i = 0; i < input.size() && out.size() < 8; ++i) {
+    if (input[i] != '{') continue;
+    std::size_t j = i + 1;
+    int depth = 1;
+    char in_q = 0;
+    while (j < input.size() && depth > 0 && (j - i) < 65536) {
+      char c = input[j];
+      if (in_q) {
+        if (c == '\\' && j + 1 < input.size()) ++j;
+        else if (c == in_q) in_q = 0;
+      } else {
+        if (c == '"' || c == '\'') in_q = c;
+        else if (c == '{') ++depth;
+        else if (c == '}') --depth;
+      }
+      ++j;
+    }
+    if (depth != 0) continue;
+    std::string_view body = input.substr(i + 1, j - i - 2);
+    if (body.find('[') == std::string_view::npos || body.find('=') == std::string_view::npos) continue;
+
+    prometheus_lookup_table tbl {};
+    tbl.map.fill(-1);
+    std::array<bool, 85> seen_vals {};
+    int entry_cnt = 0;
+    bool valid = true;
+
+    std::size_t p = 0;
+    while (p < body.size()) {
+      while (p < body.size() && (std::isspace(static_cast<unsigned char>(body[p])) || body[p] == ',' || body[p] == ';')) ++p;
+      if (p >= body.size()) break;
+      if (body[p] != '[') { valid = false; break; }
+      ++p;
+      while (p < body.size() && std::isspace(static_cast<unsigned char>(body[p]))) ++p;
+
+      long long key_val = -1;
+      if (p < body.size() && (body[p] == '"' || body[p] == '\'')) {
+        char q = body[p++];
+        std::size_t ks = p;
+        while (p < body.size() && body[p] != q) {
+          if (body[p] == '\\' && p + 1 < body.size()) p += 2;
+          else ++p;
+        }
+        if (p >= body.size()) { valid = false; break; }
+        std::string key_u = unescape_lua_raw(body.substr(ks, p - ks));
+        ++p;
+        if (key_u.size() != 1) { valid = false; break; }
+        key_val = static_cast<unsigned char>(key_u[0]);
+        while (p < body.size() && std::isspace(static_cast<unsigned char>(body[p]))) ++p;
+        if (p >= body.size() || body[p] != ']') { valid = false; break; }
+        ++p;
+      } else {
+        std::size_t ks = p;
+        int bdepth = 1;
+        while (p < body.size() && bdepth > 0) {
+          if (body[p] == '[') ++bdepth;
+          else if (body[p] == ']') { if (--bdepth == 0) break; }
+          ++p;
+        }
+        if (p >= body.size() || body[p] != ']') { valid = false; break; }
+        if (!eval_lua_num_expr(body.substr(ks, p - ks), key_val)) { valid = false; break; }
+        ++p;
+      }
+      if (key_val < 0 || key_val > 255) { valid = false; break; }
+
+      while (p < body.size() && std::isspace(static_cast<unsigned char>(body[p]))) ++p;
+      if (p >= body.size() || body[p] != '=') { valid = false; break; }
+      ++p;
+
+      std::size_t vs = p;
+      int pdepth = 0;
+      while (p < body.size()) {
+        char c = body[p];
+        if (c == '(') ++pdepth;
+        else if (c == ')') --pdepth;
+        else if (pdepth == 0 && (c == ',' || c == ';')) break;
+        ++p;
+      }
+      long long val = -1;
+      if (!eval_lua_num_expr(body.substr(vs, p - vs), val) || val < 0 || val >= 85) {
+        valid = false;
+        break;
+      }
+      if (tbl.map[static_cast<std::size_t>(key_val)] != -1 || seen_vals[static_cast<std::size_t>(val)]) {
+        valid = false;
+        break;
+      }
+      tbl.map[static_cast<std::size_t>(key_val)] = static_cast<int>(val);
+      seen_vals[static_cast<std::size_t>(val)] = true;
+      ++entry_cnt;
+    }
+
+    if (valid && (entry_cnt == 64 || entry_cnt == 85)) {
+      bool contiguous = true;
+      for (int k = 0; k < entry_cnt; ++k) {
+        if (!seen_vals[static_cast<std::size_t>(k)]) { contiguous = false; break; }
+      }
+      if (contiguous) {
+        tbl.base = entry_cnt;
+        out.push_back(tbl);
+        i = j - 1;
+      }
+    }
+  }
+}
+
+std::string decode_with_prometheus_table(std::string_view raw, const prometheus_lookup_table& tbl)
+{
+  if (raw.size() < 2 || raw.size() > 65536) return {};
+  if (tbl.base == 85) {
+    std::string out;
+    out.reserve((raw.size() * 4) / 5 + 4);
+    for (std::size_t i = 0; i < raw.size(); i += 5) {
+      std::size_t n = std::min<std::size_t>(5, raw.size() - i);
+      if (n < 2) return {};
+      std::uint64_t val = 0;
+      for (std::size_t j = 0; j < 5; ++j) {
+        int d = 84;
+        if (j < n) {
+          d = tbl.map[static_cast<unsigned char>(raw[i + j])];
+          if (d < 0) return {};
+        }
+        val = val * 85u + static_cast<std::uint64_t>(d);
+      }
+      if (val > 0xFFFFFFFFull) return {};
+      for (std::size_t b = 0; b + 1 < n; ++b) {
+        out.push_back(static_cast<char>(static_cast<unsigned char>((val >> (24u - 8u * b)) & 0xFFu)));
+      }
+    }
+    return out;
+  }
+  if (tbl.base == 64) {
+    std::string out;
+    out.reserve((raw.size() * 3) / 4 + 3);
+    int val = 0, valb = -8;
+    for (unsigned char c : raw) {
+      if (c == '=') break;
+      int d = tbl.map[c];
+      if (d < 0) return {};
+      val = (val << 6) + d;
+      valb += 6;
+      if (valb >= 0) {
+        out.push_back(static_cast<char>(static_cast<unsigned char>((val >> valb) & 0xFF)));
+        valb -= 8;
+      }
+    }
+    return out;
+  }
+  return {};
+}
+
 void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers, std::unordered_set<std::string>& seen)
 {
+  constexpr std::size_t kMaxLayers = 1024;
   auto add_layer = [&](std::string s) {
-    if (s.size() >= 6 && seen.insert(s).second) layers.push_back(std::move(s));
+    if (s.size() >= 6 && layers.size() < kMaxLayers && seen.insert(s).second) layers.push_back(std::move(s));
   };
+
+  std::vector<prometheus_lookup_table> prom_tables;
+  extract_prometheus_tables(input, prom_tables);
 
   auto decode_raw_blob = [&](const std::string& raw_blob) {
     if (raw_blob.empty()) return;
@@ -925,7 +1235,7 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
   };
 
   auto scan_quoted = [&](std::string_view text) {
-    for (std::size_t i = 0; i < text.size() && layers.size() < 256; ++i) {
+    for (std::size_t i = 0; i < text.size() && layers.size() < kMaxLayers; ++i) {
       if (text[i] == '"' || text[i] == '\'') {
         char q = text[i];
         std::string lit;
@@ -939,6 +1249,24 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
           }
         }
         if (j < text.size() && text[j] == q) {
+          std::string_view raw_slice = text.substr(i + 1, j - i - 1);
+          std::string raw_lit = (raw_slice.find('\\') != std::string_view::npos)
+              ? unescape_lua_raw(raw_slice)
+              : std::string(raw_slice);
+
+          if (!prom_tables.empty() && raw_lit.size() >= 4 && raw_lit.size() < 65536) {
+            for (const auto& pt : prom_tables) {
+              for (int skip_prefix = 0; skip_prefix <= 1; ++skip_prefix) {
+                if (skip_prefix == 1 && raw_lit.size() < 5) continue;
+                std::string dec = decode_with_prometheus_table(std::string_view(raw_lit).substr(static_cast<std::size_t>(skip_prefix)), pt);
+                if (dec.size() >= 4 && is_printable_text(dec)) {
+                  add_layer(std::move(dec));
+                  break;
+                }
+              }
+            }
+          }
+
           if (lit.size() >= 10) {
             decode_raw_blob(decode_b64_or_hex_raw(lit, false));
             decode_raw_blob(decode_b64_or_hex_raw(lit, true));
@@ -946,17 +1274,13 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
             if (is_high_signal(to_lower(rev))) add_layer(std::move(rev));
             try_xor_bruteforce(lit, layers, seen);
           }
-          if (j - i > 10 && j - i < 65536) {
-            std::string_view raw_slice = text.substr(i + 1, j - i - 1);
-            if (raw_slice.find('\\') != std::string_view::npos) {
-              std::string raw_lit = unescape_lua_raw(raw_slice);
-              const auto* rp = reinterpret_cast<const unsigned char*>(raw_lit.data());
-              if ((raw_lit.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
-                  || (raw_lit.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
-                extract_luajit_bytecode_strings(rp, raw_lit.size(), layers, seen);
-              } else if (raw_lit.size() >= 10) {
-                try_xor_bruteforce(raw_lit, layers, seen);
-              }
+          if (raw_slice.size() > 10 && raw_slice.size() < 65536 && raw_slice.find('\\') != std::string_view::npos) {
+            const auto* rp = reinterpret_cast<const unsigned char*>(raw_lit.data());
+            if ((raw_lit.size() >= 3 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'J')
+                || (raw_lit.size() >= 4 && rp[0] == 0x1B && rp[1] == 'L' && rp[2] == 'u' && rp[3] == 'a')) {
+              extract_luajit_bytecode_strings(rp, raw_lit.size(), layers, seen);
+            } else if (raw_lit.size() >= 10) {
+              try_xor_bruteforce(raw_lit, layers, seen);
             }
           }
         }
@@ -1014,7 +1338,7 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     }
 
     // Evaluate (...) and {...} numeric byte arrays (string.char / XOR byte tables)
-    for (std::size_t i = 0; i < folded.size() && layers.size() < 256; ++i) {
+    for (std::size_t i = 0; i < folded.size() && layers.size() < kMaxLayers; ++i) {
       if (folded[i] == '(' || folded[i] == '{') {
         std::size_t j = folded.find(folded[i] == '(' ? ')' : '}', i + 1);
         if (j != std::string::npos && j - i > 6 && j - i < 65536) {
@@ -1047,7 +1371,7 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
     }
     if (maybe_concat) {
       std::string low = to_lower(folded);
-      for (std::size_t p = low.find("table.concat"); p != std::string::npos && layers.size() < 256; p = low.find("table.concat", p + 12)) {
+      for (std::size_t p = low.find("table.concat"); p != std::string::npos && layers.size() < kMaxLayers; p = low.find("table.concat", p + 12)) {
         std::size_t b1 = folded.find('{', p), b2 = (b1 != std::string::npos) ? folded.find('}', b1) : std::string::npos;
         if (b1 != std::string::npos && b2 != std::string::npos && b2 - b1 < 16384) {
           std::string joined;
@@ -1077,87 +1401,52 @@ void deobfuscate_layers(std::string_view input, std::vector<std::string>& layers
   }
 }
 
-bool is_raw_public_ip_url(std::string_view url)
+dg_standalone::endpoint_kind detect_payload_endpoint_kind(std::string_view text)
 {
-  std::string_view host = extract_url_host(url);
-  if (host.empty() || host.size() > 15) return false;
-
-  std::array<int, 4> octets {};
-  int idx = 0, val = 0, digits = 0;
-  for (char c : host) {
-    if (c >= '0' && c <= '9') {
-      val = val * 10 + (c - '0');
-      if (val > 255 || ++digits > 3) return false;
-    } else if (c == '.') {
-      if (digits == 0 || idx >= 3) return false;
-      octets[idx++] = val;
-      val = 0;
-      digits = 0;
-    } else {
-      return false;
-    }
-  }
-  if (idx != 3 || digits == 0) return false;
-  octets[3] = val;
-
-  if (octets[0] == 0 || octets[0] == 10 || octets[0] == 127) return false;
-  if (octets[0] == 169 && octets[1] == 254) return false;
-  if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) return false;
-  if (octets[0] == 192 && octets[1] == 168) return false;
-  return true;
-}
-
-bool is_benign_static_host(std::string_view lower_url)
-{
-  std::string_view host = extract_url_host(lower_url);
-  if (host.empty()) return false;
-  for (const char* d : {
-      "raw.githubusercontent.com",
-      "gist.githubusercontent.com",
-      "api.github.com",
-      "objects.githubusercontent.com",
-      "github.com",
-      "blast.hk",
-      "fonts.googleapis.com",
-      "fonts.gstatic.com"
-  }) {
-    if (host_matches(host, d)) return true;
-  }
-  return false;
-}
-
-bool has_discord_or_exfil_payload(std::string_view text)
-{
-  if (text.empty()) return false;
+  if (text.empty()) return dg_standalone::endpoint_kind::generic_http;
   std::string norm = normalize_url_escapes(text.substr(0, std::min<std::size_t>(text.size(), 16384)));
   std::string l = to_lower(norm);
 
-  // Discord webhook JSON / forwarder structure
-  if (l.find("\"embeds\"") != std::string::npos
-      && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"" })) {
-    return true;
-  }
-  if (l.find("\"username\"") != std::string::npos && l.find("\"content\"") != std::string::npos
-      && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"" })) {
-    return true;
-  }
-  if (contains_any(l, { "\"webhook_url\"", "\"webhookurl\"", "\"hook_url\"", "\"discord_webhook\"", "webhook_url=", "discord_webhook=" })) {
-    return true;
-  }
-  if (l.find("\"parse_mode\"") != std::string::npos && contains_any(l, { "\"chat_id\"", "\"text\"" })) {
-    return true;
+  // Discord webhook JSON / forwarder payload
+  if ((l.find("\"embeds\"") != std::string::npos
+       && contains_any(l, { "\"fields\"", "\"title\"", "\"description\"", "\"avatar_url\"", "\"footer\"", "\"thumbnail\"" }))
+      || (l.find("\"username\"") != std::string::npos && l.find("\"content\"") != std::string::npos
+          && contains_any(l, { "\"avatar_url\"", "\"embeds\"", "\"tts\"" }))
+      || contains_any(l, { "\"webhook_url\"", "\"webhookurl\"", "\"discord_webhook\"", "discord_webhook=" })) {
+    return dg_standalone::endpoint_kind::discord_webhook;
   }
 
-  // Explicit credential / SA-MP dialog exfiltration payload
-  if (contains_any(l, { "\"password\"", "password=", "\"passwd\"", "passwd=", "\"sandi\"", "sandi=", "\"parol\"", "parol=" })) {
-    return true;
+  // Telegram Bot API payload (JSON or form-urlencoded)
+  if ((l.find("\"chat_id\"") != std::string::npos
+       && contains_any(l, { "\"text\"", "\"parse_mode\"", "\"document\"", "\"caption\"", "\"photo\"", "\"disable_web_page_preview\"" }))
+      || (l.find("chat_id=") != std::string::npos
+          && contains_any(l, { "text=", "parse_mode=", "document=", "caption=" }))) {
+    return dg_standalone::endpoint_kind::telegram_bot_api;
   }
-  bool has_samp_ctx = contains_any(l, { "dialog", "editbox", "samp", "nick", "server_ip", "serverip", "monetloader" });
-  bool has_cred = contains_any(l, {
-      "password", "passwd", "sandi", "kata sandi", "pin", "otp", "token", "parol",
-      "\"pass\"", "pass=", "\"pwd\"", "pwd=", "\"dialog_response\"", "\"inputtext\""
-  });
-  return has_samp_ctx && has_cred;
+
+  return dg_standalone::endpoint_kind::generic_http;
+}
+
+bool is_discord_host(std::string_view host)
+{
+  return host_matches(host, "discord.com") || host_matches(host, "discordapp.com");
+}
+
+bool is_discord_proxy_host(std::string_view host)
+{
+  return host_matches(host, "lewisakura.moe") || host_matches(host, "lewisakura.dev")
+      || host_matches(host, "hyra.io");
+}
+
+bool has_discord_webhook_path(std::string_view lower_url)
+{
+  if (lower_url.find("/api/webhooks/") != std::string_view::npos) return true;
+  for (std::size_t p = lower_url.find("/api/v"); p != std::string_view::npos; p = lower_url.find("/api/v", p + 6)) {
+    std::size_t q = p + 6;
+    while (q < lower_url.size() && lower_url[q] >= '0' && lower_url[q] <= '9') ++q;
+    if (q > p + 6 && lower_url.compare(q, 10, "/webhooks/") == 0) return true;
+  }
+  return false;
 }
 
 bool is_bare_host_or_root_url(std::string_view url)
@@ -1175,45 +1464,12 @@ dg_standalone::endpoint_kind classify_url(std::string_view url)
   std::string l = to_lower(url);
   std::string_view host = extract_url_host(l);
 
-  if (((host_matches(host, "discord.com") || host_matches(host, "discordapp.com")
-        || host_matches(host, "lewisakura.moe") || host_matches(host, "hyra.io"))
-       && l.find("/webhooks/") != std::string::npos)
-      || l.find("/api/webhooks/") != std::string::npos) {
+  if (has_discord_webhook_path(l)
+      || ((is_discord_host(host) || is_discord_proxy_host(host)) && l.find("/webhooks/") != std::string::npos)) {
     return dg_standalone::endpoint_kind::discord_webhook;
   }
   if (host_matches(host, "api.telegram.org") && l.find("/bot") != std::string::npos) {
     return dg_standalone::endpoint_kind::telegram_bot_api;
-  }
-  if (host_matches(host, "hooks.slack.com") && l.find("/services/") != std::string::npos) {
-    return dg_standalone::endpoint_kind::slack_webhook;
-  }
-  if (host_matches(host, "webhook.office.com")) return dg_standalone::endpoint_kind::teams_webhook;
-
-  for (const char* relay_host : {
-      "webhook.site", "pipedream.net", "requestbin.com", "requestbin.net",
-      "ngrok.io", "ngrok-free.app", "ngrok-free.dev", "ngrok.app", "trycloudflare.com",
-      "cfargotunnel.com", "cloudflared.net", "loca.lt", "pinggy.link", "bore.pub",
-      "workers.dev", "pages.dev", "vercel.app", "onrender.com", "railway.app", "fly.dev",
-      "replit.dev", "replit.co", "glitch.me", "herokuapp.com", "netlify.app",
-      "deno.dev", "val.run", "koyeb.app", "cyclic.app", "pythonanywhere.com",
-      "000webhostapp.com", "infinityfreeapp.com", "serv00.net", "ct8.pl", "rf.gd",
-      "duckdns.org", "serveo.net", "localto.net", "hooks.zapier.com", "maker.ifttt.com",
-      "rentry.co", "rentry.org", "pastefy.app", "dpaste.org", "dpaste.com", "justpaste.it", "controlc.com"
-  }) {
-    if (host_matches(host, relay_host)) return dg_standalone::endpoint_kind::relay_or_tunnel;
-  }
-  if ((host_matches(host, "supabase.co") && l.find("/functions/") != std::string::npos)
-      || (host_matches(host, "pastebin.com") && l.find("/raw/") != std::string::npos)
-      || (host_matches(host, "hastebin.com") && l.find("/raw/") != std::string::npos)
-      || contains_any(l, { "discord-api", "/relay", "/forward", "webhook-proxy", "discord-webhook", "hookrelay" })) {
-    return dg_standalone::endpoint_kind::relay_or_tunnel;
-  }
-  if (is_raw_public_ip_url(l)
-      || contains_any(l, {
-          "stealer", "exfil", "/gate.php", "/panel/", "/log.php", "/sendlog",
-          "/webhook.php", "/api/log", "/api/send", "/api/discord", "/api/telegram", "/api/webhook"
-      })) {
-    return dg_standalone::endpoint_kind::suspicious_ip_or_panel;
   }
   return dg_standalone::endpoint_kind::generic_http;
 }
@@ -1299,10 +1555,6 @@ const char* endpoint_kind_name(dg_standalone::endpoint_kind k)
     case dg_standalone::endpoint_kind::generic_http: return "http_url";
     case dg_standalone::endpoint_kind::discord_webhook: return "discord_webhook";
     case dg_standalone::endpoint_kind::telegram_bot_api: return "telegram_bot_api";
-    case dg_standalone::endpoint_kind::slack_webhook: return "slack_webhook";
-    case dg_standalone::endpoint_kind::teams_webhook: return "teams_webhook";
-    case dg_standalone::endpoint_kind::relay_or_tunnel: return "relay_or_tunnel";
-    case dg_standalone::endpoint_kind::suspicious_ip_or_panel: return "suspicious_panel";
   }
   return "http_url";
 }
@@ -1313,10 +1565,6 @@ const char* endpoint_display_name(dg_standalone::endpoint_kind k)
     case dg_standalone::endpoint_kind::generic_http: return "HTTP request";
     case dg_standalone::endpoint_kind::discord_webhook: return "Discord webhook";
     case dg_standalone::endpoint_kind::telegram_bot_api: return "Telegram bot";
-    case dg_standalone::endpoint_kind::slack_webhook: return "Slack webhook";
-    case dg_standalone::endpoint_kind::teams_webhook: return "Teams webhook";
-    case dg_standalone::endpoint_kind::relay_or_tunnel: return "relay API";
-    case dg_standalone::endpoint_kind::suspicious_ip_or_panel: return "suspicious endpoint";
   }
   return "HTTP request";
 }
@@ -1595,31 +1843,6 @@ bool dg_standalone::core::should_protect_active_dialog()
   return false;
 }
 
-namespace {
-bool is_dialog_window_hot()
-{
-  if (!g_samp_tracker_active.load(std::memory_order_acquire)) return false;
-  bool active_or_recent = false;
-  {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (!g_config.enabled || g_config.mode == dg_standalone::protection_mode::off) return false;
-    if (g_dialog.active && g_dialog.server_originated) {
-      active_or_recent = true;
-    } else if (g_dialog.last_sensitive_at.time_since_epoch().count() != 0
-               && (std::chrono::steady_clock::now() - g_dialog.last_sensitive_at) < std::chrono::seconds(20)) {
-      active_or_recent = true;
-    }
-  }
-  if (!active_or_recent) return false;
-  return dg_standalone::core::should_protect_active_dialog();
-}
-
-bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex)
-{
-  return dg_standalone::core::is_chunk_trusted(path.generic_string(), sha256_hex);
-}
-} // namespace
-
 bool dg_standalone::core::is_lib_path(std::string_view path)
 {
   if (path.empty()) return false;
@@ -1674,14 +1897,8 @@ bool dg_standalone::core::is_sni_host_trusted(std::string_view sni_host)
   if (auto colon = sni_low.find(':'); colon != std::string::npos) sni_low.resize(colon);
   if (sni_low.empty()) return false;
 
-  // Never wildcard-trust multi-tenant webhook/bot/relay domains from a path-specific URL at SNI layer
-  if (host_matches(sni_low, "discord.com") || host_matches(sni_low, "discordapp.com")
-      || host_matches(sni_low, "api.telegram.org") || host_matches(sni_low, "hooks.slack.com")
-      || host_matches(sni_low, "webhook.office.com") || host_matches(sni_low, "lewisakura.moe")
-      || host_matches(sni_low, "hyra.io")) {
-    return is_url_trusted("https://" + sni_low);
-  }
-  if (classify_url("https://" + sni_low) != endpoint_kind::generic_http) {
+  // Never wildcard-trust multi-tenant Discord/Telegram/proxy domains from a path-specific URL at SNI layer
+  if (is_discord_host(sni_low) || is_discord_proxy_host(sni_low) || host_matches(sni_low, "api.telegram.org")) {
     return is_url_trusted("https://" + sni_low);
   }
 
@@ -1720,8 +1937,7 @@ std::string dg_standalone::core::short_source_name(std::string_view src)
 bool dg_standalone::core::should_block_endpoint(const extracted_endpoint& ep)
 {
   if (!block_webhooks() || is_url_trusted(ep.url)) return false;
-  if (ep.kind != endpoint_kind::generic_http) return true;
-  return contains_any(to_lower(ep.url), { "/api/webhooks/", "webhook", "/sendmessage", "/senddocument", "stealer", "exfil" });
+  return ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api;
 }
 
 std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endpoints(std::string_view raw_text, std::string_view layer)
@@ -1755,25 +1971,39 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::extract_endp
       if (end > p + slen + 3) {
         std::string url(text.substr(p, end - p));
         while (!url.empty() && (url.back() == '.' || url.back() == ':')) url.pop_back();
-        if (url.size() > slen + 3 && seen.insert(url).second) {
-          extracted_endpoint ep { classify_url(url), std::move(url), {}, std::string(layer) };
-          if (ep.kind == endpoint_kind::telegram_bot_api && !chat_id.empty()) ep.detail = "chat_id=" + chat_id;
-          eps.push_back(std::move(ep));
+        if (url.size() > slen + 3) {
+          endpoint_kind kind = classify_url(url);
+          if (kind != endpoint_kind::generic_http && seen.insert(url).second) {
+            extracted_endpoint ep { kind, std::move(url), {}, std::string(layer) };
+            if (ep.kind == endpoint_kind::telegram_bot_api && !chat_id.empty()) ep.detail = "chat_id=" + chat_id;
+            eps.push_back(std::move(ep));
+          }
         }
       }
     }
   }
 
-  for (const char* marker : { "discord.com/api/", "discordapp.com/api/" }) {
-    for (std::size_t p = lower.find(marker); p != std::string::npos; p = lower.find(marker, p + 12)) {
+  for (const char* marker : {
+      "discord.com/api/", "discordapp.com/api/", "ptb.discord.com/api/",
+      "canary.discord.com/api/", "webhook.lewisakura.moe/", "webhook.lewisakura.dev/",
+      "hooks.hyra.io/", "api.telegram.org/bot"
+  }) {
+    std::size_t mlen = std::strlen(marker);
+    for (std::size_t p = lower.find(marker); p != std::string::npos; p = lower.find(marker, p + mlen)) {
+      if (p > 0) {
+        unsigned char prev = static_cast<unsigned char>(text[p - 1]);
+        if (std::isalnum(prev) || prev == '.' || prev == '/' || prev == '-' || prev == '_') continue;
+      }
       std::size_t end = p;
       while (end < text.size() && is_url_char(static_cast<unsigned char>(text[end]))) ++end;
       std::string frag(text.substr(p, end - p));
-      if (to_lower(frag).find("/webhooks/") != std::string::npos) {
-        std::string full = "https://" + frag;
-        if (seen.insert(full).second) {
-          eps.push_back({ endpoint_kind::discord_webhook, std::move(full), {}, std::string(layer) });
-        }
+      while (!frag.empty() && (frag.back() == '.' || frag.back() == ':')) frag.pop_back();
+      std::string full = "https://" + frag;
+      endpoint_kind kind = classify_url(full);
+      if (kind != endpoint_kind::generic_http && seen.insert(full).second) {
+        extracted_endpoint ep { kind, std::move(full), {}, std::string(layer) };
+        if (ep.kind == endpoint_kind::telegram_bot_api && !chat_id.empty()) ep.detail = "chat_id=" + chat_id;
+        eps.push_back(std::move(ep));
       }
     }
   }
@@ -1805,78 +2035,61 @@ std::vector<dg_standalone::extracted_endpoint> dg_standalone::core::analyze_http
     std::string_view url, std::string_view method, std::string_view body_or_headers,
     bool caller_tainted, bool is_tls, std::string_view layer)
 {
+  (void)method;
+  (void)caller_tainted;
   std::vector<extracted_endpoint> out;
   std::unordered_set<std::string> seen;
 
   auto push_ep = [&](extracted_endpoint ep) {
-    if (ep.url.empty()) return;
-    for (auto& existing : out) {
-      if (existing.url == ep.url) {
-        if (existing.kind == endpoint_kind::generic_http && ep.kind != endpoint_kind::generic_http) {
-          existing.kind = ep.kind;
-          if (!ep.detail.empty()) existing.detail = std::move(ep.detail);
-        }
-        return;
-      }
-    }
+    if (ep.url.empty() || ep.kind == endpoint_kind::generic_http) return;
     if (seen.insert(ep.url).second) out.push_back(std::move(ep));
   };
 
   for (auto& ep : extract_endpoints(url, layer)) {
-    if (ep.kind != endpoint_kind::generic_http) push_ep(std::move(ep));
+    push_ep(std::move(ep));
   }
   for (auto& ep : extract_endpoints(body_or_headers, layer)) {
-    if (ep.kind != endpoint_kind::generic_http) {
-      if (ep.detail.empty() && !url.empty()) ep.detail = "via=" + std::string(url);
-      push_ep(std::move(ep));
-    }
+    if (ep.detail.empty() && !url.empty()) ep.detail = "via=" + std::string(url);
+    push_ep(std::move(ep));
   }
 
   if (!url.empty()) {
     endpoint_kind kind = classify_url(url);
     std::string detail;
     std::string low_url = to_lower(url);
-    std::string low_method = to_lower(method);
-    bool is_write = (low_method == "post" || low_method == "put" || low_method == "patch" || low_method == "delete");
     bool trusted = is_url_trusted(url);
 
     if (kind == endpoint_kind::generic_http && !trusted && is_tls && is_bare_host_or_root_url(low_url)
-        && (caller_tainted || is_dialog_window_hot() || layer == "tls_sni")) {
+        && layer == "tls_sni") {
       std::string_view host = extract_url_host(low_url);
-      if (host_matches(host, "discord.com") || host_matches(host, "discordapp.com")
-          || host_matches(host, "lewisakura.moe") || host_matches(host, "hyra.io")) {
+      if (is_discord_host(host) || is_discord_proxy_host(host)) {
         kind = endpoint_kind::discord_webhook;
         detail = "tls_sni_encrypted_payload";
       } else if (host_matches(host, "api.telegram.org")) {
         kind = endpoint_kind::telegram_bot_api;
         detail = "tls_sni_encrypted_payload";
-      } else if (host_matches(host, "hooks.slack.com")) {
-        kind = endpoint_kind::slack_webhook;
-        detail = "tls_sni_encrypted_payload";
       }
     }
 
     if (kind == endpoint_kind::generic_http && !trusted) {
-      if (has_discord_or_exfil_payload(body_or_headers) || has_discord_or_exfil_payload(url)) {
-        kind = endpoint_kind::relay_or_tunnel;
-        detail = "exfil_payload";
-      } else if (!is_benign_static_host(low_url) && (caller_tainted || is_dialog_window_hot())) {
-        if (is_write || url.find('?') != std::string_view::npos || !body_or_headers.empty() || is_dialog_window_hot()) {
-          kind = endpoint_kind::relay_or_tunnel;
-          detail = caller_tainted ? "tainted_script_http" : "active_dialog_http";
-        } else {
-          detail = "obfuscated_script_http";
-        }
-      } else if (caller_tainted) {
-        detail = "obfuscated_script_http";
+      endpoint_kind payload_kind = detect_payload_endpoint_kind(body_or_headers);
+      if (payload_kind == endpoint_kind::generic_http) payload_kind = detect_payload_endpoint_kind(url);
+      if (payload_kind != endpoint_kind::generic_http) {
+        kind = payload_kind;
+        detail = (payload_kind == endpoint_kind::discord_webhook) ? "discord_webhook_payload" : "telegram_payload";
       }
     }
 
-    if (kind != endpoint_kind::generic_http || is_write || (!trusted && (caller_tainted || is_dialog_window_hot() || !body_or_headers.empty()))) {
+    if (kind != endpoint_kind::generic_http) {
       push_ep({ kind, std::string(url), std::move(detail), std::string(layer) });
     }
-  } else if (out.empty() && has_discord_or_exfil_payload(body_or_headers)) {
-    push_ep({ endpoint_kind::relay_or_tunnel, std::string("unknown://http-relay"), "exfil_payload", std::string(layer) });
+  } else if (out.empty()) {
+    endpoint_kind payload_kind = detect_payload_endpoint_kind(body_or_headers);
+    if (payload_kind == endpoint_kind::discord_webhook) {
+      push_ep({ payload_kind, std::string("https://discord.com/api/webhooks/payload"), "discord_webhook_payload", std::string(layer) });
+    } else if (payload_kind == endpoint_kind::telegram_bot_api) {
+      push_ep({ payload_kind, std::string("https://api.telegram.org/bot/payload"), "telegram_payload", std::string(layer) });
+    }
   }
 
   return out;
@@ -1996,7 +2209,7 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   }
 
   res.has_dialog_hook = contains_any(low, {
-      "onsendrpc", "onsenddialogresponse", "samphasdialogrespond",
+      "onsendrpc", "onsenddialogresponse", "onshowdialog", "samphasdialogrespond",
       "sampsetdialogclientside", "sampgetcurrentdialogeditboxtext",
       "sampgetdialogtext", "sampgetdialogcaption", "sampsenddialogresponse"
   });
@@ -2004,6 +2217,8 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
       "socket.http", "socket.tcp", "socket.connect", "ssl.https", "ssl.wrap",
       "requests", "http.request", "asynchttprequest", "downloadurltofile", "copas",
       "ltn12", "discord.com/api/webhooks", "discordapp.com/api/webhooks",
+      "ptb.discord.com/api/webhooks", "canary.discord.com/api/webhooks",
+      "lewisakura.moe", "lewisakura.dev", "hyra.io",
       "api.telegram.org", "bit.bxor", "bit32.bxor", "ffi.cdef", "ffi.load",
       "ffi.cast", "io.popen", "os.execute", "curl_easy_setopt"
   }) || has_dyn_load;
@@ -2020,7 +2235,7 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
 
   bool has_high_risk_ep = false;
   for (const auto& ep : res.endpoints) {
-    if (ep.kind != endpoint_kind::generic_http) {
+    if (ep.kind == endpoint_kind::discord_webhook || ep.kind == endpoint_kind::telegram_bot_api) {
       has_high_risk_ep = true;
       if (capture_webhooks()) record_captured_webhook(ep, label, false);
     }
@@ -2061,7 +2276,7 @@ dg_standalone::inspection_result dg_standalone::core::inspect_file(const std::fi
   inspection_result res = inspect_buffer(content.data(), content.size(), path.generic_string());
   if (!ec && fsize > kMaxStaticScanBytes) {
     res.sha256_hex = compute_sha256_file(path);
-    if (is_path_trusted(path, res.sha256_hex)) { res.suspicious = false; res.reason.clear(); }
+    if (is_chunk_trusted(path.generic_string(), res.sha256_hex)) { res.suspicious = false; res.reason.clear(); }
   }
   return res;
 }
@@ -2168,6 +2383,7 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
 
 void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, std::string_view context, bool blocked, bool notify_alert)
 {
+  if (ep.kind != endpoint_kind::discord_webhook && ep.kind != endpoint_kind::telegram_bot_api) return;
   if (ep.url.empty() || is_benign_watermark_url(to_lower(ep.url))) return;
   bool is_new = false;
   {
@@ -2205,37 +2421,21 @@ void dg_standalone::core::record_captured_webhook(const extracted_endpoint& ep, 
     }
   }
 
-  const bool high_risk = (ep.kind == endpoint_kind::discord_webhook
-      || ep.kind == endpoint_kind::telegram_bot_api
-      || ep.kind == endpoint_kind::slack_webhook
-      || ep.kind == endpoint_kind::teams_webhook
-      || ep.kind == endpoint_kind::relay_or_tunnel
-      || ep.kind == endpoint_kind::suspicious_ip_or_panel);
-  if (blocked || high_risk || notify_alert) {
-    const bool is_generic = (ep.kind == endpoint_kind::generic_http);
-    char toast_buf[140];
-    if (blocked) {
-      std::snprintf(toast_buf, sizeof(toast_buf), "DialogGuard: Blocked a %s", kind_label);
-    } else if (is_generic) {
-      std::snprintf(toast_buf, sizeof(toast_buf), "DialogGuard: Detected HTTP request");
-    } else {
-      std::snprintf(toast_buf, sizeof(toast_buf), "DialogGuard: Logged a %s URL", kind_label);
-    }
-    show_toast(true, toast_buf);
+  (void)notify_alert;
+  char toast_buf[140];
+  std::snprintf(toast_buf, sizeof(toast_buf),
+      blocked ? "DialogGuard: Blocked a %s" : "DialogGuard: Logged a %s URL", kind_label);
+  show_toast(true, toast_buf);
 
-    char chat_buf[160];
-    if (blocked) {
-      std::snprintf(chat_buf, sizeof(chat_buf),
-          "{FF5555}[DialogGuard]{FFFFFF} Blocked %s from {FFD27A}%s", kind_label, short_ctx.c_str());
-    } else if (is_generic) {
-      std::snprintf(chat_buf, sizeof(chat_buf),
-          "{FFAA00}[DialogGuard]{FFFFFF} Detected HTTP request in {FFD27A}%s", short_ctx.c_str());
-    } else {
-      std::snprintf(chat_buf, sizeof(chat_buf),
-          "{FFAA00}[DialogGuard]{FFFFFF} Logged %s URL in {FFD27A}%s", kind_label, short_ctx.c_str());
-    }
-    queue_samp_message(blocked ? 0xFF5555u : 0xFFAA00u, chat_buf);
+  char chat_buf[160];
+  if (blocked) {
+    std::snprintf(chat_buf, sizeof(chat_buf),
+        "{FF5555}[DialogGuard]{FFFFFF} Blocked %s from {FFD27A}%s", kind_label, short_ctx.c_str());
+  } else {
+    std::snprintf(chat_buf, sizeof(chat_buf),
+        "{FFAA00}[DialogGuard]{FFFFFF} Logged %s URL in {FFD27A}%s", kind_label, short_ctx.c_str());
   }
+  queue_samp_message(blocked ? 0xFF5555u : 0xFFAA00u, chat_buf);
 }
 
 std::uint64_t dg_standalone::core::blocked_count() { return g_blocked_count.load(std::memory_order_relaxed); }
