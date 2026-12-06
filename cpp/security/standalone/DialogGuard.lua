@@ -98,7 +98,7 @@ function main()
       window_open[0] = not window_open[0]
     end)
   else
-    sampAddChatMessage(chat_prefix .. 'Settings UI unavailable; security monitoring remains active.', 0xF1C40F)
+    sampAddChatMessage(chat_prefix .. 'Settings UI unavailable; monitoring stays on.', 0xF1C40F)
   end
 
   while true do
@@ -111,7 +111,7 @@ function main()
             and normalize_path(loaded_script.path) == requested_path then
           local script_name = loaded_script.name
           loaded_script:unload()
-          sampAddChatMessage(chat_prefix .. 'Queued ' .. script_name .. ' for unloading after a security alert.', 0xFF6B6B)
+          sampAddChatMessage(chat_prefix .. 'Unloading ' .. script_name .. ' now.', 0xFF6B6B)
           break
         end
       end

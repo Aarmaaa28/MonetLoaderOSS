@@ -558,7 +558,7 @@ int lua_dg_add_event_handler(lua_State* L)
     const bool own_observer = g_lua.type(L, 2) == LUA_TFUNCTION && g_lua.tocfunction
         && g_lua.tocfunction(L, 2) == lua_dg_on_receive_rpc;
     if (name && !own_observer && is_stream_event({name, len})) {
-      dg_standalone::core::record_rpc_reader(lua_context_label(L));
+      dg_standalone::core::record_rpc_reader(lua_context_label(L), std::string_view(name, len));
       return 0;  // never register the reader
     }
   }
@@ -582,7 +582,7 @@ int lua_dg_global_newindex(lua_State* L)
     if (key && is_stream_event({key, len})) {
       // Global function style ("function onReceiveRpc(...)"): swallow the
       // assignment so the loader's GOOD_EVENTS scan never wires it up.
-      dg_standalone::core::record_rpc_reader(lua_context_label(L));
+      dg_standalone::core::record_rpc_reader(lua_context_label(L), std::string_view(key, len));
       return 0;
     }
   }
@@ -728,7 +728,7 @@ bool inspect_connection_http_buffer(std::uintptr_t conn_key, const void* buf, st
     }
     return blocked;
   } catch (...) {
-    dg_standalone::core::log_warn("Could not inspect an outbound HTTP request.");
+    dg_standalone::core::log_warn("Could not inspect an outbound request; letting it through.");
     return false;
   }
 }
@@ -1162,8 +1162,8 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   install_scope.commit();
-  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%.*s)",
-      static_cast<void*>(L), static_cast<int>(label.size()), label.data());
+  dg_standalone::core::log_info("Installed Lua guards for '%.*s' (state %p): dialog sends, RPC stream and URL checks.",
+      static_cast<int>(label.size()), label.data(), static_cast<void*>(L));
 }
 
 // ------ LuaJIT Hook Trampolines ------
@@ -1180,6 +1180,14 @@ void push_lua_input_error(lua_State* L)
   if (g_lua.pushstring) g_lua.pushstring(L, "DialogGuard could not process the complete Lua input.");
 }
 
+// Shared by the load trampolines: a failed install is retried on the next
+// script entry for the same state.
+void warn_guard_failed(std::string_view label)
+{
+  dg_standalone::core::log_warn("Could not install Lua guards for '%.*s'; will retry on the next script entry.",
+      static_cast<int>(label.size()), label.data());
+}
+
 bool inspect_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::string_view label, dg_standalone::inspection_result& result)
 {
   if (dg_standalone::core::is_lib_path(label) || !dg_standalone::core::is_enabled()) return true;
@@ -1189,7 +1197,7 @@ bool inspect_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::strin
   std::string context(label);
   if (context.empty() || context.front() == '<' || context.front() == '=') context = lua_context_label(L);
   if (result.urls.empty()) {
-    dg_standalone::core::log_warn("Found a suspicious script '%.*s': %s.",
+    dg_standalone::core::log_warn("Suspicious script '%.*s': %s.",
         static_cast<int>(context.size()), context.data(), result.reason.c_str());
     dg_standalone::core::request_script_unload(context);
     dg_standalone::core::report_suspicious_script(context);
@@ -1234,7 +1242,7 @@ int h_lua_loadx(lua_State* L, lua_Reader reader, void* data, const char* chunkna
     try {
       if (should_install_lua_state_guards(label, res)) install_lua_state_guards(L, label);
     } catch (...) {
-      dg_standalone::core::log_warn("Could not install Lua guards after loading '%.*s'.", static_cast<int>(label.size()), label.data());
+      warn_guard_failed(label);
     }
   }
   return status;
@@ -1265,7 +1273,7 @@ int h_lua_load(lua_State* L, lua_Reader reader, void* data, const char* chunknam
     try {
       if (should_install_lua_state_guards(label, res)) install_lua_state_guards(L, label);
     } catch (...) {
-      dg_standalone::core::log_warn("Could not install Lua guards after loading '%.*s'.", static_cast<int>(label.size()), label.data());
+      warn_guard_failed(label);
     }
   }
   return status;
@@ -1289,7 +1297,7 @@ int h_luaL_loadbufferx(lua_State* L, const char* buff, size_t sz, const char* na
     try {
       if (should_install_lua_state_guards(label, res)) install_lua_state_guards(L, label);
     } catch (...) {
-      dg_standalone::core::log_warn("Could not install Lua guards after loading '%.*s'.", static_cast<int>(label.size()), label.data());
+      warn_guard_failed(label);
     }
   }
   return status;
@@ -1313,7 +1321,7 @@ int h_luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* nam
     try {
       if (should_install_lua_state_guards(label, res)) install_lua_state_guards(L, label);
     } catch (...) {
-      dg_standalone::core::log_warn("Could not install Lua guards after loading '%.*s'.", static_cast<int>(label.size()), label.data());
+      warn_guard_failed(label);
     }
   }
   return status;
@@ -1341,14 +1349,14 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
       }
     }
   } catch (...) {
-    dg_standalone::core::log_warn("Could not inspect Lua file '%s'; allowing the loader to continue.", filename);
+    dg_standalone::core::log_warn("Could not inspect '%s'; letting the loader continue.", filename);
   }
   const int status = o_luaL_loadfilex(L, filename, mode);
   if (status == LUA_OK) {
     try {
       if (should_install_lua_state_guards(filename, result)) install_lua_state_guards(L, filename);
     } catch (...) {
-      dg_standalone::core::log_warn("Could not install Lua guards after loading '%s'.", filename);
+      warn_guard_failed(filename);
     }
   }
   return status;
@@ -1541,10 +1549,8 @@ bool try_hook_luajit()
 
       if (any_hooked) {
         g_luajit_hooked.store(true, std::memory_order_release);
-        dg_standalone::core::log_info("Hooked Lua runtime '%s' (loadx=%p, load=%p, pcall=%p, resume=%p, call=%p)",
-            entry.first.c_str(), reinterpret_cast<void*>(g_lua.loadx),
-            reinterpret_cast<void*>(g_lua.load), reinterpret_cast<void*>(g_lua.pcall),
-            reinterpret_cast<void*>(g_lua.resume), reinterpret_cast<void*>(g_lua.call));
+        dg_standalone::core::log_info("Hooked Lua runtime '%s': loads, pcalls and resumes now pass through DialogGuard.",
+            entry.first.c_str());
         return true;
       }
       dlclose(h);
@@ -1684,7 +1690,7 @@ void try_hook_native_net()
       using S = decltype(tag);
       S::o_write = { a, S::h_write };
       if (!hook_succeeded(S::o_write.apply())) return false;
-      dg_standalone::core::log_info("Hooked SSL_write in '%s'", entry.first.c_str());
+      dg_standalone::core::log_info("Hooked SSL_write in '%s'; TLS requests can be inspected.", entry.first.c_str());
       return true;
     });
     hook_slot(dlsym(h, "SSL_ctrl"), g_ssl_c_idx, [](auto tag, std::uintptr_t a) {
@@ -1804,7 +1810,7 @@ bool try_hook_samp()
         amlsamp->AddReceiveRPCListener(on_amlsamp_receive_rpc);
         dg_standalone::core::set_samp_tracker_active(true);
         g_samp_hooked.store(true, std::memory_order_release);
-        dg_standalone::core::log_info("Attached SA-MP RPC tracker via AMLSAMP");
+        dg_standalone::core::log_info("Attached SA-MP dialog tracking through AMLSAMP.");
         dlclose(aml_h);
         return true;
       }
@@ -1878,8 +1884,8 @@ void watcher_loop()
     dg_standalone::core::init();
     const bool protection_enabled = dg_standalone::core::is_enabled();
     dg_standalone::core::samp_add_chat_message(protection_enabled
-        ? "Protection is enabled and monitoring this session."
-        : "Protection is disabled in the current settings.", protection_enabled ? 0x2ECC71 : 0xF1C40F);
+        ? "Protection is on - watching this session."
+        : "Protection is off in the settings.", protection_enabled ? 0x2ECC71 : 0xF1C40F);
 
     // Attach runtime hooks before the startup scan.
     try {
@@ -1888,16 +1894,16 @@ void watcher_loop()
       try_hook_luajit();
       if (!g_deferred_builtin.load(std::memory_order_acquire)) try_hook_samp();
     } catch (const std::exception& error) {
-      dg_standalone::core::log_warn("Initial hook discovery failed and will be retried: %s", error.what());
+      dg_standalone::core::log_warn("Hook setup failed: %s; retrying.", error.what());
     } catch (...) {
-      dg_standalone::core::log_warn("Initial hook discovery failed and will be retried.");
+      dg_standalone::core::log_warn("Hook setup failed; retrying.");
     }
     try {
       dg_standalone::core::scan_disk_scripts();
     } catch (const std::exception& error) {
-      dg_standalone::core::log_warn("The startup script scan could not finish: %s", error.what());
+      dg_standalone::core::log_warn("Startup scan failed: %s.", error.what());
     } catch (...) {
-      dg_standalone::core::log_warn("The startup script scan could not finish.");
+      dg_standalone::core::log_warn("Startup scan failed.");
     }
 
     std::size_t attempts = 0;
@@ -1906,7 +1912,7 @@ void watcher_loop()
       try {
         if (!g_deferred_builtin.load(std::memory_order_acquire) && detect_builtin_monetloader_guard()) {
           g_deferred_builtin.store(true, std::memory_order_release);
-          dg_standalone::core::log_info("Detected MonetLoader's built-in guard. Lua HTTP and native network monitoring remain active.");
+          dg_standalone::core::log_info("MonetLoader's built-in guard detected; Lua HTTP and native network monitoring stay active.");
         }
         if (!g_luajit_hooked.load(std::memory_order_acquire)) try_hook_luajit();
         if (!g_deferred_builtin.load(std::memory_order_acquire) && !g_samp_hooked.load(std::memory_order_acquire)) try_hook_samp();
@@ -1917,18 +1923,18 @@ void watcher_loop()
           next_native_scan = now + std::chrono::seconds(5);
         }
       } catch (const std::exception& error) {
-        dg_standalone::core::log_warn("Hook discovery will be retried: %s", error.what());
+        dg_standalone::core::log_warn("Hook setup failed: %s; trying again next pass.", error.what());
       } catch (...) {
-        dg_standalone::core::log_warn("Hook discovery will be retried after an unexpected error.");
+        dg_standalone::core::log_warn("Hook setup failed; trying again next pass.");
       }
 
       std::this_thread::sleep_for(attempts < 100 ? std::chrono::milliseconds(50) : std::chrono::seconds(1));
       ++attempts;
     }
   } catch (const std::exception& error) {
-    dg_standalone::core::log_error("The runtime watcher stopped after an error: %s", error.what());
+    dg_standalone::core::log_error("Watcher stopped: %s; no more hook or scan updates.", error.what());
   } catch (...) {
-    dg_standalone::core::log_error("The runtime watcher stopped after an unexpected error.");
+    dg_standalone::core::log_error("Watcher stopped unexpectedly; no more hook or scan updates.");
   }
 }
 

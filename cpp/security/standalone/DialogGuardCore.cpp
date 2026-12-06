@@ -471,7 +471,7 @@ void update_config_and_save(Change&& change, bool clear_pending_unloads = false)
     path = g_config_path;
   }
   if (!path.empty() && !save_config_file(path, next)) {
-    dg_standalone::core::log_error("Could not save DialogGuard settings to '%s'.", path.c_str());
+    dg_standalone::core::log_error("Could not save settings to '%s'; changes stay in memory.", path.c_str());
   }
 }
 
@@ -638,7 +638,7 @@ void dg_standalone::core::samp_add_chat_message(std::string_view text, std::uint
 
 void dg_standalone::core::report_suspicious_script(std::string_view context)
 {
-  samp_add_chat_message("A suspicious script was found: " + script_name_from_context(context) + ".",
+  samp_add_chat_message("Suspicious script " + script_name_from_context(context) + " - details in the log.",
       kSampChatWarningColor);
 }
 
@@ -714,8 +714,8 @@ void dg_standalone::core::init()
     std::lock_guard<std::mutex> state_lock(g_state_mutex);
     g_initialized = true;
   }
-  log_info("DialogGuard started (mode=%s, action=%s, config=%s)",
-      protection_mode_name(get_mode()), guard_action_name(get_action()),
+  log_info("DialogGuard %s ready: mode %s, response action %s, config %s",
+      PROJECT_VERSION, protection_mode_name(get_mode()), guard_action_name(get_action()),
       g_config_path.empty() ? "<memory>" : g_config_path.c_str());
 }
 
@@ -735,7 +735,7 @@ void dg_standalone::core::reload_config()
     const bool exists = std::filesystem::exists(cfg_path, ec);
     if (!exists && !ec) {
       if (!save_config_file(cfg_path, next)) {
-        log_error("Could not create DialogGuard settings at '%s'.", cfg_path.c_str());
+        log_error("Could not create settings at '%s'; running with defaults.", cfg_path.c_str());
       }
     } else if (std::ifstream ifs(cfg_path); ifs) {
       rapidjson::IStreamWrapper wrapper(ifs);
@@ -743,18 +743,19 @@ void dg_standalone::core::reload_config()
       rapidjson::ParseResult pr = doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(wrapper);
       if (pr.IsError() || !doc.IsObject()) {
         if (pr.IsError()) {
-          log_error("Could not parse DialogGuard.json: %s. Using default settings.", rapidjson::GetParseError_En(pr.Code()));
+          log_error("Could not parse %s (%s); running with defaults.", cfg_path.c_str(),
+              rapidjson::GetParseError_En(pr.Code()));
         } else {
-          log_error("DialogGuard.json must contain a JSON object. Using default settings.");
+          log_error("%s is not a JSON object; running with defaults.", cfg_path.c_str());
         }
         if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) {
-          if (!save_config_file(cfg_path, next)) log_error("Could not rewrite default DialogGuard settings.");
+          if (!save_config_file(cfg_path, next)) log_error("Could not rewrite default settings at '%s'.", cfg_path.c_str());
         }
       } else {
         apply_config_document(doc, next);
       }
     } else {
-      log_error("Could not open DialogGuard settings at '%s'. Using default settings.", cfg_path.c_str());
+      log_error("Could not open settings at '%s'; running with defaults.", cfg_path.c_str());
     }
   }
 
@@ -834,15 +835,17 @@ bool dg_standalone::core::request_script_unload(std::string_view script_path)
   return true;
 }
 
-void dg_standalone::core::record_rpc_reader(std::string_view context)
+void dg_standalone::core::record_rpc_reader(std::string_view context, std::string_view event)
 {
   // A script that attaches to onSendRpc/onReceiveRpc/onSendPacket/onReceivePacket
   // can see and rewrite the whole network stream: neutralize its handler and
   // queue the script for unloading (once per script).
   if (!request_script_unload(context)) return;
-  const std::string name = script_name_from_context(context);
-  log_warn("Script '%s' attached to the raw RPC/packet stream; unloading it.", name.c_str());
-  samp_add_chat_message("Unloading " + name + " for reading RPC traffic.", kSampChatWarningColor);
+  log_warn("'%.*s' hooked %.*s; unloading it before it can read server traffic.",
+      static_cast<int>(context.size()), context.data(),
+      static_cast<int>(event.size()), event.data());
+  samp_add_chat_message("Unloading " + script_name_from_context(context) + " (hooked "
+      + std::string(event) + ").", kSampChatWarningColor);
 }
 
 std::string dg_standalone::core::take_script_unload_request()
@@ -1378,7 +1381,7 @@ void dg_standalone::core::scan_disk_scripts()
         const auto result = inspect_file(path);
         if (!result.suspicious) continue;
         ++flagged;
-        log_warn("Found a suspicious script '%s' (%s).", path.c_str(), result.reason.c_str());
+        log_warn("Suspicious script '%s': %s.", path.c_str(), result.reason.c_str());
         request_script_unload(path.generic_string());
         if (result.urls.empty()) {
           report_suspicious_script(path.filename().string());
@@ -1388,7 +1391,7 @@ void dg_standalone::core::scan_disk_scripts()
       }
     }
   }
-  log_info("Startup scan complete: checked %zu scripts and flagged %zu as suspicious.", total, flagged);
+  log_info("Startup scan: %zu scripts checked, %zu flagged.", total, flagged);
 }
 
 void dg_standalone::core::record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only)
@@ -1398,8 +1401,8 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   bool log_ev = false;
   { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_events; }
   if (!log_ev) return;
-  const char* action = redacted_only ? "Redacted an untrusted response for" : "Blocked an untrusted operation for";
-  log_warn("%s dialog #%u (source: '%.*s').", action, static_cast<unsigned>(dialog_id),
+  log_warn("%s dialog #%u response from '%.*s'.", redacted_only ? "Redacted" : "Blocked",
+      static_cast<unsigned>(dialog_id),
       static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
   // In-game notice, once per script + dialog + action, so a blocked send is
   // visible without reading the log file.
@@ -1436,15 +1439,18 @@ void dg_standalone::core::record_detected_url(const detected_url& url, std::stri
 
   const std::string script_name = script_name_from_context(source);
   if (blocked) {
-    log_warn("Blocked an HTTP or HTTPS request via %s (source: '%s'). URL: %s.",
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
+    log_warn("Blocked request (%s) from '%s': %s",
+        url.layer.empty() ? "unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
   } else {
-    log_info("Detected an HTTP or HTTPS URL via %s (source: '%s'). URL: %s.",
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
+    log_info("URL seen in %s from '%s': %s",
+        url.layer.empty() ? "unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
   }
 
   send_url_alert(script_name, url.url, blocked);
-  if (blocked) show_toast(true, "DialogGuard blocked a URL request.");
+  if (blocked) {
+    const std::string toast = "Blocked a URL request from " + script_name + ".";
+    show_toast(true, toast.c_str());
+  }
 }
 
 std::uint64_t dg_standalone::core::blocked_count() { return g_blocked_count.load(std::memory_order_relaxed); }

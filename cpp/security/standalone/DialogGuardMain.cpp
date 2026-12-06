@@ -64,12 +64,12 @@ void start_once()
     if (aml_handle) dlclose(aml_handle);
     dg_standalone::core::set_toast_callback(nullptr);
     g_aml.store(nullptr, std::memory_order_release);
-    dg_standalone::core::log_error("DialogGuard could not start: %s", error.what());
+    dg_standalone::core::log_error("DialogGuard did not start: %s; no protection this session.", error.what());
   } catch (...) {
     if (aml_handle) dlclose(aml_handle);
     dg_standalone::core::set_toast_callback(nullptr);
     g_aml.store(nullptr, std::memory_order_release);
-    dg_standalone::core::log_error("DialogGuard could not start because of an unexpected error.");
+    dg_standalone::core::log_error("DialogGuard did not start; no protection this session.");
   }
 }
 
