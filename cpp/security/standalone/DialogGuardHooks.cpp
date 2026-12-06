@@ -1017,12 +1017,6 @@ int lua_dg_api_take_script_unload_request(lua_State* L)
   return 1;
 }
 
-int lua_dg_api_get_detected_url_count(lua_State* L)
-{
-  g_lua.pushinteger(L, static_cast<lua_Integer>(dg_standalone::core::detected_urls_count()));
-  return 1;
-}
-
 void set_lua_api_function(lua_State* L, int table, const char* name, lua_CFunction function)
 {
   g_lua.pushstring(L, name);
@@ -1059,7 +1053,6 @@ bool install_lua_api(lua_State* L)
   set_lua_api_function(L, table, "action", lua_dg_api_get_action);
   set_lua_api_function(L, table, "set_action", lua_dg_api_set_action);
   set_lua_api_function(L, table, "take_unload_request", lua_dg_api_take_script_unload_request);
-  set_lua_api_function(L, table, "detected_urls_count", lua_dg_api_get_detected_url_count);
   g_lua.pushstring(L, "dialog_guard");
   g_lua.pushvalue(L, table);
   g_lua.rawset(L, LUA_GLOBALSINDEX);
