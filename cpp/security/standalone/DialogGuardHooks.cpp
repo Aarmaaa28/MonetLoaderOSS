@@ -311,6 +311,17 @@ std::string pending_lua_call_context(lua_State* L, int nargs, const char* fallba
 
 int call_orig_pcall(lua_State* L, int nargs, int nresults, int errfunc);
 
+// Invokes the global Lua function name(bs, extra...) for the bitstream at
+// stack index 2. Results stay on the stack; the caller restores the top.
+template <typename PushExtra>
+bool bs_invoke(lua_State* L, const char* name, int nresults, PushExtra&& push_extra)
+{
+  g_lua.getfield(L, LUA_GLOBALSINDEX, name);
+  if (g_lua.type(L, -1) != LUA_TFUNCTION) return false;
+  g_lua.pushvalue(L, 2);
+  return call_orig_pcall(L, 1 + push_extra(), nresults, 0) == LUA_OK;
+}
+
 void flush_samp_chat_messages(lua_State* L)
 {
   if (!L || !g_lua.gettop || !g_lua.settop || !g_lua.getfield || !g_lua.type
@@ -438,16 +449,10 @@ int lua_dg_rpc_sender(lua_State* L)
       && (g_lua.type(L, 2) == LUA_TUSERDATA || g_lua.type(L, 2) == LUA_TLIGHTUSERDATA)) {
     // Calls the global Lua function name(bs, extra...) and leaves its results on
     // the stack; the caller restores the top with settop(base) afterwards.
-    auto bs_call = [&](const char* name, int nresults, auto&& push_extra) {
-      g_lua.getfield(L, LUA_GLOBALSINDEX, name);
-      if (g_lua.type(L, -1) != LUA_TFUNCTION) return false;
-      g_lua.pushvalue(L, 2);
-      return call_orig_pcall(L, 1 + push_extra(), nresults, 0) == LUA_OK;
-    };
     const int base = g_lua.gettop(L);
     int dialog_id = -1;
-    if (bs_call("raknetBitStreamResetReadPointer", 0, [] { return 0; })
-        && bs_call("raknetBitStreamReadInt16", 1, [] { return 0; })
+    if (bs_invoke(L, "raknetBitStreamResetReadPointer", 0, [] { return 0; })
+        && bs_invoke(L, "raknetBitStreamReadInt16", 1, [] { return 0; })
         && g_lua.type(L, -1) == LUA_TNUMBER) {
       dialog_id = static_cast<int>(g_lua.tointeger(L, -1));
     }
@@ -455,12 +460,12 @@ int lua_dg_rpc_sender(lua_State* L)
     if (dialog_id >= 0 && dg_standalone::core::should_protect_dialog_response(static_cast<std::uint16_t>(dialog_id))) {
       if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
         // Rewrite the bitstream in place as a sanitized response.
-        bs_call("raknetBitStreamResetWritePointer", 0, [] { return 0; });
-        bs_call("raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, dialog_id); return 1; });
-        bs_call("raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
-        bs_call("raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
-        bs_call("raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 10); return 1; });
-        bs_call("raknetBitStreamWriteString", 0, [&] { g_lua.pushstring(L, "[REDACTED]"); return 1; });
+        bs_invoke(L, "raknetBitStreamResetWritePointer", 0, [] { return 0; });
+        bs_invoke(L, "raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, dialog_id); return 1; });
+        bs_invoke(L, "raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
+        bs_invoke(L, "raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
+        bs_invoke(L, "raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 10); return 1; });
+        bs_invoke(L, "raknetBitStreamWriteString", 0, [&] { g_lua.pushstring(L, "[REDACTED]"); return 1; });
         g_lua.settop(L, base);
         dg_standalone::core::record_blocked_event(lua_state_label(L), static_cast<std::uint16_t>(dialog_id), true);
       } else {
@@ -479,6 +484,60 @@ int lua_dg_rpc_sender(lua_State* L)
     return 2;
   }
   return g_lua.gettop(L) - nargs;
+}
+
+// Passive onReceiveRpc observer: mirrors incoming ShowDialog into the dialog
+// state from the loader's own event stream, so tracking works without any
+// native SAMP hook. Registered through addEventHandler (one per script state).
+int lua_dg_on_receive_rpc(lua_State* L)
+{
+  const int nargs = g_lua.gettop(L);
+  if (nargs < 2 || g_lua.type(L, 1) != LUA_TNUMBER
+      || static_cast<int>(g_lua.tointeger(L, 1)) != RakNet::RPC_ScrShowDialog
+      || (g_lua.type(L, 2) != LUA_TUSERDATA && g_lua.type(L, 2) != LUA_TLIGHTUSERDATA)) return 0;
+  const int base = nargs;
+  int id = -1, style = 0;
+  std::string title, text;
+  auto read_str = [&](std::string* out) {
+    if (!bs_invoke(L, "raknetBitStreamReadInt8", 1, [] { return 0; }) || g_lua.type(L, -1) != LUA_TNUMBER)
+      return false;
+    const int len = static_cast<int>(g_lua.tointeger(L, -1));
+    if (len <= 0) {
+      if (out) out->clear();
+      return true;
+    }
+    if (!bs_invoke(L, "raknetBitStreamReadString", 1, [&] { g_lua.pushinteger(L, len); return 1; })
+        || g_lua.type(L, -1) != LUA_TSTRING) return false;
+    if (out) {
+      size_t n = 0;
+      const char* s = g_lua.tolstring(L, -1, &n);
+      if (const void* z = std::memchr(s, 0, n)) n = static_cast<size_t>(static_cast<const char*>(z) - s);
+      out->assign(s, n);
+    }
+    return true;
+  };
+  bool ok = bs_invoke(L, "raknetBitStreamResetReadPointer", 0, [] { return 0; })
+      && bs_invoke(L, "raknetBitStreamReadInt16", 1, [] { return 0; })
+      && g_lua.type(L, -1) == LUA_TNUMBER;
+  if (ok) id = static_cast<int>(g_lua.tointeger(L, -1));
+  if (ok) ok = bs_invoke(L, "raknetBitStreamReadInt8", 1, [] { return 0; }) && g_lua.type(L, -1) == LUA_TNUMBER;
+  if (ok) style = static_cast<int>(g_lua.tointeger(L, -1));
+  if (ok) ok = read_str(&title) && read_str(nullptr) && read_str(nullptr);
+  if (ok) ok = bs_invoke(L, "raknetBitStreamDecodeString", 1, [&] { g_lua.pushinteger(L, 4096); return 1; })
+      && g_lua.type(L, -1) == LUA_TSTRING;
+  if (ok) {
+    size_t n = 0;
+    const char* s = g_lua.tolstring(L, -1, &n);
+    if (const void* z = std::memchr(s, 0, n)) n = static_cast<size_t>(static_cast<const char*>(z) - s);
+    text.assign(s, n);
+  }
+  g_lua.settop(L, base);
+  if (ok && id >= 0 && id <= 0x7FFF) {
+    dg_standalone::core::on_server_show_dialog(static_cast<std::int16_t>(id),
+        static_cast<std::uint8_t>(style), std::move(title), std::move(text));
+    dg_standalone::core::set_samp_tracker_active(true);
+  }
+  return 0;
 }
 
 bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_view layer)
@@ -976,15 +1035,8 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
     }
   }
   if (!dg_standalone::core::is_enabled()) return;
-  {
-    std::lock_guard<std::mutex> lock(g_states_mutex);
-    if (!g_guarded_states.insert(L).second) return;
-  }
-  g_last_guarded_state.store(L, std::memory_order_release);
-  lua_guard_install_scope install_scope(L);
-
   if (g_lua.checkstack && !g_lua.checkstack(L, 8)) return;
-  int saved_top = g_lua.gettop(L);
+  const int saved_top = g_lua.gettop(L);
   auto wrap_global = [&](const char* name, lua_CFunction fn) {
     g_lua.getfield(L, LUA_GLOBALSINDEX, name);
     if (g_lua.type(L, -1) == LUA_TFUNCTION && (!g_lua.tocfunction || g_lua.tocfunction(L, -1) != fn)) {
@@ -994,6 +1046,22 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
       g_lua.settop(L, saved_top);
     }
   };
+
+  // Refreshed on every attempt: samp globals register per script state and
+  // scripts may replace them, so these five must stay guarded.
+  wrap_global("sampSendDialogResponse", lua_dg_send_dialog_response);
+  wrap_global("raknetSendRpc", lua_dg_rpc_sender);
+  wrap_global("raknetSendRpcEx", lua_dg_rpc_sender);
+  wrap_global("sampHasDialogRespond", lua_dg_samp_has_dialog_respond);
+  wrap_global("sampSetDialogClientside", lua_dg_samp_set_dialog_clientside);
+  g_lua.settop(L, saved_top);
+
+  {
+    std::lock_guard<std::mutex> lock(g_states_mutex);
+    if (!g_guarded_states.insert(L).second) return;
+  }
+  g_last_guarded_state.store(L, std::memory_order_release);
+  lua_guard_install_scope install_scope(L);
 
   wrap_global("require", lua_dg_require_wrapper);
   wrap_global("asyncHttpRequest", lua_dg_http_fn_wrapper);
@@ -1012,11 +1080,14 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
   g_lua.settop(L, saved_top);
   patch_socket_metatables(L);
 
-  wrap_global("sampSendDialogResponse", lua_dg_send_dialog_response);
-  wrap_global("raknetSendRpc", lua_dg_rpc_sender);
-  wrap_global("raknetSendRpcEx", lua_dg_rpc_sender);
-  wrap_global("sampHasDialogRespond", lua_dg_samp_has_dialog_respond);
-  wrap_global("sampSetDialogClientside", lua_dg_samp_set_dialog_clientside);
+  // Track incoming dialogs through the loader's own event stream; works even
+  // when no native SAMP hook (AMLSAMP / ReceiveIgnoreRPC) is available.
+  g_lua.getfield(L, LUA_GLOBALSINDEX, "addEventHandler");
+  if (g_lua.type(L, -1) == LUA_TFUNCTION) {
+    g_lua.pushstring(L, "onReceiveRpc");
+    g_lua.pushcclosure(L, lua_dg_on_receive_rpc, 0);
+    call_orig_pcall(L, 2, 0, 0);
+  }
 
   g_lua.settop(L, saved_top);
   install_scope.commit();

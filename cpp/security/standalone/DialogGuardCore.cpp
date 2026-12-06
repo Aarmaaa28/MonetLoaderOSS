@@ -66,6 +66,7 @@ std::filesystem::path g_config_path, g_log_path, g_compat_profile_path;
 std::ofstream g_log_file;
 std::string g_last_detected_url;
 std::unordered_set<std::string> g_seen_urls;
+std::unordered_set<std::string> g_seen_dialog_notices;
 std::deque<std::string> g_pending_unloads;
 std::unordered_set<std::string> g_queued_unloads;
 bool g_initialized = false;
@@ -1384,11 +1385,27 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   else g_blocked_count.fetch_add(1, std::memory_order_relaxed);
   bool log_ev = false;
   { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_events; }
-  if (log_ev) {
-    const char* action = redacted_only ? "Redacted an untrusted response for" : "Blocked an untrusted operation for";
-    log_warn("%s dialog #%u (source: '%.*s').", action, static_cast<unsigned>(dialog_id),
-        static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
+  if (!log_ev) return;
+  const char* action = redacted_only ? "Redacted an untrusted response for" : "Blocked an untrusted operation for";
+  log_warn("%s dialog #%u (source: '%.*s').", action, static_cast<unsigned>(dialog_id),
+      static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
+  // In-game notice, once per script + dialog + action, so a blocked send is
+  // visible without reading the log file.
+  const std::string name = script_name_from_context(source);
+  std::string key = name + '|' + std::to_string(dialog_id) + (redacted_only ? "|r" : "|b");
+  bool is_new = false;
+  {
+    std::lock_guard<std::mutex> l(g_state_mutex);
+    if (g_seen_dialog_notices.size() < 4096) is_new = g_seen_dialog_notices.insert(std::move(key)).second;
   }
+  if (!is_new) return;
+  std::string message = redacted_only ? "Redacted" : "Blocked";
+  message.append(" dialog #");
+  message.append(std::to_string(dialog_id));
+  message.append(" response from ");
+  message.append(name);
+  message.push_back('.');
+  samp_add_chat_message(message, redacted_only ? kSampChatWarningColor : kSampChatBlockedColor);
 }
 
 void dg_standalone::core::record_detected_url(const detected_url& url, std::string_view context, bool blocked)
