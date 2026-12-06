@@ -27,7 +27,7 @@ typedef struct DialogGuardAPI {
   int (*inspect_lua_buffer)(const char* source, size_t len, char* reason_out, size_t reason_cap);
   int (*is_active_dialog_protected)(void);
 
-  /* v2 compatibility fields; DialogGuard no longer captures live traffic. */
+  /* Legacy v2 fields. DialogGuard no longer captures live traffic. */
   uint64_t (*get_captured_webhooks_count)(void);
   int (*get_last_captured_webhook)(char* url_out, size_t url_cap);
 

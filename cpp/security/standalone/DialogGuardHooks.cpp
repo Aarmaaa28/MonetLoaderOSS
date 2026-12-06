@@ -78,7 +78,7 @@ bool mark_address_and_apply(std::uintptr_t addr, Hook& hook)
   return false;
 }
 
-// ------ Dynamic LuaJIT C API (zero DT_NEEDED) ------
+// --- LuaJIT runtime hooks ---
 struct {
   int (*loadx)(lua_State*, lua_Reader, void*, const char*, const char*) = nullptr;
   int (*load)(lua_State*, lua_Reader, void*, const char*) = nullptr;
@@ -237,7 +237,7 @@ std::string active_lua_source(lua_State* L)
 
 std::string lua_context_label(lua_State* L)
 {
-  // A Lua source may point to a wrapper module, so use MonetLoader's script path when available.
+  // Lua may report a wrapper module as the source; use MonetLoader's script path when available.
   std::string path = monetloader_script_path(L);
   if (!path.empty()) return path;
   std::string source = active_lua_source(L);
@@ -300,7 +300,7 @@ void flush_samp_chat_messages(lua_State* L)
   g_samp_chat_flush_active.clear(std::memory_order_release);
 }
 
-// Lua dialog API wrappers.
+// Wrappers for Lua's dialog-response APIs.
 
 int call_lua_upvalue(lua_State* L)
 {
@@ -440,7 +440,7 @@ bool rewrite_lua_dialog_response(lua_State* L, int bs_index,
 {
   if (!fields.valid || replacement.size() > UINT8_MAX) return false;
 
-  // Only the input text changes; the other response fields stay as they are.
+  // Keep the dialog ID, button, and list item unchanged; replace only the input text.
   if (!call_lua_bitstream_noresult(L, "raknetBitStreamResetWritePointer", bs_index)
       || !call_lua_bitstream_write_integer(L, "raknetBitStreamWriteInt16", bs_index, fields.dialog_id)
       || !call_lua_bitstream_write_integer(L, "raknetBitStreamWriteInt8", bs_index, fields.button)
@@ -967,7 +967,7 @@ void prepare_lua_state(lua_State* L, std::string_view label, bool protect)
 
   g_lua.settop(L, saved_top);
   g_in_lua_guard = false;
-  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%.*s)",
+  dg_standalone::core::log_info("Installed DialogGuard wrappers for Lua state %p (%.*s).",
       static_cast<void*>(L), static_cast<int>(label.size()), label.data());
 }
 
@@ -977,12 +977,12 @@ void prepare_lua_state_safely(lua_State* L, std::string_view label, bool protect
     prepare_lua_state(L, label, protect);
   } catch (...) {
     g_in_lua_guard = false;
-    dg_standalone::core::log_warn("Could not prepare Lua state (%.*s).",
+    dg_standalone::core::log_warn("Couldn't set up Lua state (%.*s).",
         static_cast<int>(label.size()), label.data());
   }
 }
 
-// ------ LuaJIT Hook Trampolines ------
+// --- LuaJIT hook handlers ---
 
 struct load_depth_guard {
   load_depth_guard() { ++g_load_depth; }
@@ -1005,7 +1005,7 @@ bool inspect_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::strin
   std::string context(label);
   if (context.empty() || context.front() == '<' || context.front() == '=') context = lua_context_label(L);
   if (result.urls.empty()) {
-    dg_standalone::core::log_warn("Found a suspicious script '%.*s': %s.",
+    dg_standalone::core::log_warn("Flagged script '%.*s' as suspicious: %s.",
         static_cast<int>(context.size()), context.data(), result.reason.c_str());
     dg_standalone::core::queue_script_unload(context);
     dg_standalone::core::report_suspicious_script(context);
@@ -1183,14 +1183,14 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
       }
     }
   } catch (...) {
-    dg_standalone::core::log_warn("Couldn't inspect Lua file '%s'; letting the loader continue.", filename);
+    dg_standalone::core::log_warn("Couldn't inspect Lua file '%s'; the loader will continue.", filename);
   }
   const int status = o_luaL_loadfilex(L, filename, mode);
   if (status == LUA_OK) {
     try {
       if (!dg_standalone::core::is_lib_path(filename)) prepare_lua_state_safely(L, filename);
     } catch (...) {
-      dg_standalone::core::log_warn("Couldn't finish loading Lua file '%s'.", filename);
+      dg_standalone::core::log_warn("Couldn't finish setting up Lua state for '%s'.", filename);
     }
   }
   return status;
@@ -1400,7 +1400,7 @@ bool try_hook_luajit()
 
       if (any_hooked) {
         g_luajit_hooked.store(true, std::memory_order_release);
-        dg_standalone::core::log_info("Hooked Lua runtime '%s' (loadx=%p, load=%p, pcall=%p, resume=%p, call=%p)",
+        dg_standalone::core::log_info("Installed hooks for Lua runtime '%s' (loadx=%p, load=%p, pcall=%p, resume=%p, call=%p).",
             entry.first.c_str(), reinterpret_cast<void*>(g_lua.loadx),
             reinterpret_cast<void*>(g_lua.load), reinterpret_cast<void*>(g_lua.pcall),
             reinterpret_cast<void*>(g_lua.resume), reinterpret_cast<void*>(g_lua.call));
@@ -1412,7 +1412,7 @@ bool try_hook_luajit()
   return false;
 }
 
-// ------ SA-MP / RakNet Universal Dialog Tracker ------
+// --- SA-MP dialog tracking ---
 
 void parse_show_dialog_bitstream(RakNet::BitStream* bs)
 {
@@ -1526,15 +1526,15 @@ bool try_hook_samp()
           amlsamp->AddReceiveRPCListener(on_amlsamp_receive_rpc);
           dg_standalone::core::set_samp_tracker_active(true);
           g_samp_tracker_hooked.store(true, std::memory_order_release);
-          dg_standalone::core::log_info("Attached SA-MP RPC tracker via AMLSAMP");
+          dg_standalone::core::log_info("Attached the SA-MP RPC tracker through AMLSAMP.");
         }
       }
       dlclose(aml_h);
     }
   }
 
-  // ReceiveIgnoreRPC exposes raw packets with RakNet mapping indices, not SA-MP RPC ids.
-  // Use AMLSAMP's decoded listener for dialog tracking; otherwise stay fail-closed.
+  // ReceiveIgnoreRPC exposes raw packets with RakNet mapping indices, not SA-MP RPC IDs.
+  // Use AMLSAMP's decoded listener to track dialogs; without it, treat outgoing responses as protected.
   if (g_samp_response_hooked.load(std::memory_order_acquire)
       || o_samp_netgame_ctor.applied()) {
     return g_samp_tracker_hooked.load(std::memory_order_acquire);
@@ -1605,7 +1605,7 @@ void watcher_loop()
     }
     if (g_stop_requested.load(std::memory_order_acquire)) return;
   }
-  dg_standalone::core::samp_add_chat_message("Startup scan started.", 0x2ECC71);
+  dg_standalone::core::samp_add_chat_message("Scanning Lua scripts...", 0x2ECC71);
 
   if (!dg_standalone::core::is_enabled()) return;
   if (detect_builtin_monetloader_guard()) g_deferred_builtin.store(true, std::memory_order_release);

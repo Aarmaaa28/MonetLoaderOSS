@@ -7,7 +7,7 @@
 
 namespace dg_standalone::detail {
 
-// Keep the full input so both the scanner and the original Lua loader see the same bytes.
+// Keep the full input so the scanner and Lua loader receive identical bytes.
 inline bool drain_lua_reader(lua_State* state, lua_Reader reader, void* data, std::string& output) noexcept
 {
   output.clear();

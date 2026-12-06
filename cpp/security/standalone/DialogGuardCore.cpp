@@ -222,7 +222,7 @@ std::string_view url_host(std::string_view url) noexcept
   return authority.substr(0, authority.find(':'));
 }
 
-// Match exact domains and subdomains only.
+// Only exempt exact domains and their subdomains.
 bool is_exempt_host(std::string_view host) noexcept
 {
   while (!host.empty() && host.back() == '.') host.remove_suffix(1);
@@ -287,7 +287,7 @@ std::string script_name_from_context(std::string_view context)
 
 void send_script_url_notice(std::string_view script_name, std::string_view url)
 {
-  const std::string lead = "Found a web address in ";
+  const std::string lead = "Found a URL in ";
   constexpr std::uint32_t color = kSampChatWarningColor;
   std::string message = lead + std::string(script_name) + ": ";
   if (message.size() + url.size() <= kSampChatBodyLimit) {
@@ -307,7 +307,7 @@ void send_script_url_notice(std::string_view script_name, std::string_view url)
   }
 }
 
-// ------ Config & Storage Discovery ------
+// --- Settings and storage paths ---
 
 std::vector<std::string> default_sensitive_keywords()
 {
@@ -410,7 +410,7 @@ bool save_config_file(const std::filesystem::path& path, const dg_standalone::gu
   for (std::int32_t id : cfg.protected_dialog_ids) dialog_ids.PushBack(id, alloc);
   doc.AddMember("protected_dialog_ids", dialog_ids, alloc);
 
-  // This storage backend doesn't reliably replace files by renaming, so write in place.
+  // Renaming does not reliably replace files on this storage backend; write directly to the target.
   std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
   if (!ofs) return false;
   rapidjson::OStreamWrapper wrapper(ofs);
@@ -484,7 +484,7 @@ void update_config_and_save(Change&& change, bool clear_pending_unloads = false)
     path = g_config_path;
   }
   if (!path.empty() && !save_config_file(path, next)) {
-    dg_standalone::core::log_error("Could not save DialogGuard settings to '%s'.", path.c_str());
+    dg_standalone::core::log_error("Couldn't save DialogGuard settings to '%s'.", path.c_str());
   }
 }
 
@@ -611,7 +611,7 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 
 } // namespace
 
-// ------ Core API Implementation ------
+// --- Core API ---
 
 void dg_standalone::core::set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path)
 {
@@ -651,7 +651,7 @@ void dg_standalone::core::samp_add_chat_message(std::string_view text, std::uint
 
 void dg_standalone::core::report_suspicious_script(std::string_view context)
 {
-  const std::string message = "Found a suspicious script: " + script_name_from_context(context) + ".";
+  const std::string message = "Suspicious script found: " + script_name_from_context(context) + ".";
   samp_add_chat_message(message, kSampChatWarningColor);
   show_alert(true, message.c_str());
 }
@@ -728,7 +728,7 @@ void dg_standalone::core::init()
     std::lock_guard<std::mutex> state_lock(g_state_mutex);
     g_initialized = true;
   }
-  log_info("DialogGuard started (mode=%s, action=%s, config=%s)",
+  log_info("DialogGuard started: mode=%s, action=%s, settings=%s",
       protection_mode_name(get_mode()), guard_action_name(get_action()),
       g_config_path.empty() ? "<memory>" : g_config_path.c_str());
 }
@@ -749,7 +749,7 @@ void dg_standalone::core::reload_config()
     const bool exists = std::filesystem::exists(cfg_path, ec);
     if (!exists && !ec) {
       if (!save_config_file(cfg_path, next)) {
-        log_error("Could not create DialogGuard settings at '%s'.", cfg_path.c_str());
+        log_error("Couldn't create DialogGuard settings at '%s'.", cfg_path.c_str());
       }
     } else if (std::ifstream ifs(cfg_path); ifs) {
       rapidjson::IStreamWrapper wrapper(ifs);
@@ -757,12 +757,12 @@ void dg_standalone::core::reload_config()
       rapidjson::ParseResult pr = doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(wrapper);
       if (pr.IsError() || !doc.IsObject()) {
         if (pr.IsError()) {
-          log_error("Could not parse DialogGuard.json: %s. Using default settings.", rapidjson::GetParseError_En(pr.Code()));
+          log_error("Couldn't parse DialogGuard.json (%s); using the default settings.", rapidjson::GetParseError_En(pr.Code()));
         } else {
-          log_error("DialogGuard.json must contain a JSON object. Using default settings.");
+          log_error("DialogGuard.json must contain a JSON object; using the default settings.");
         }
         if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) {
-          if (!save_config_file(cfg_path, next)) log_error("Could not rewrite default DialogGuard settings.");
+          if (!save_config_file(cfg_path, next)) log_error("Couldn't save the default DialogGuard settings.");
         }
       } else {
         const auto has_bool = [&](const char* key) {
@@ -787,11 +787,11 @@ void dg_standalone::core::reload_config()
         const bool migrate = !has_current_settings || has_legacy_settings;
         apply_config_document(doc, next);
         if (migrate && !save_config_file(cfg_path, next)) {
-          log_error("Could not update DialogGuard.json.");
+          log_error("Couldn't update DialogGuard.json.");
         }
       }
     } else {
-      log_error("Could not open DialogGuard settings at '%s'. Using default settings.", cfg_path.c_str());
+      log_error("Couldn't open DialogGuard settings at '%s'; using the defaults.", cfg_path.c_str());
     }
   }
 
@@ -1003,7 +1003,7 @@ bool dg_standalone::core::has_pending_script_unloads()
 
 void dg_standalone::core::pause_after_startup_scan()
 {
-  // Keep hooks installed; paused handlers pass through to the game.
+  // Leave the hooks installed; paused handlers pass calls through to the game.
   g_paused_after_startup_scan.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -1057,7 +1057,7 @@ bool active_dialog_is_protected_locked()
 {
   if (!g_config.enabled || g_config.mode == dg_standalone::protection_mode::off
       || g_paused_after_startup_scan.load(std::memory_order_acquire)) return false;
-  // Without a decoded RPC tracker, protect responses rather than assume no dialog is open.
+  // If the decoded RPC tracker is unavailable, treat outgoing responses as protected; the active dialog is unknown.
   if (!g_samp_tracker_active.load(std::memory_order_acquire)) return true;
   if (!g_dialog.active) return false;
   if (!g_config.protected_dialog_ids.empty()
@@ -1179,7 +1179,7 @@ bool dg_standalone::core::is_path_trusted(const std::filesystem::path& path, con
 std::vector<dg_standalone::detected_url> dg_standalone::core::extract_urls(std::string_view text, std::string_view layer)
 {
   std::vector<detected_url> urls;
-  // Keep HTTPS results before HTTP results.
+  // Append HTTP matches after HTTPS matches.
   std::vector<detected_url> http_urls;
   std::unordered_set<std::string> seen;
   std::size_t search_from = 0;
@@ -1233,7 +1233,7 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
 
   if (!result.urls.empty()) {
     result.suspicious = true;
-    result.reason = "The script contains a web address.";
+    result.reason = "The script contains a URL.";
   } else if (result.has_dialog_hook && result.uses_network_api) {
     result.suspicious = true;
     result.reason = "The script combines dialog APIs with web requests.";
@@ -1272,7 +1272,7 @@ bool dg_standalone::core::scan_disk_scripts()
   std::error_code ec;
   std::size_t total = 0;
   std::size_t flagged = 0;
-  // Skip storage aliases of folders already scanned.
+  // Avoid scanning the same folder through multiple storage paths.
   std::unordered_set<std::string> scanned_directories;
   std::unordered_set<std::string> scanned_files;
   for (const auto& root : g_storage_roots) {
@@ -1298,7 +1298,7 @@ bool dg_standalone::core::scan_disk_scripts()
         const auto result = inspect_file(path);
         if (!result.suspicious) continue;
         ++flagged;
-        log_warn("Found a suspicious script '%s' (%s).", path.c_str(), result.reason.c_str());
+        log_warn("Flagged script '%s' as suspicious (%s).", path.c_str(), result.reason.c_str());
         queue_script_unload(path.generic_string());
         if (result.urls.empty()) {
           report_suspicious_script(path.filename().string());
@@ -1308,7 +1308,7 @@ bool dg_standalone::core::scan_disk_scripts()
       }
     }
   }
-  log_info("Startup scan complete: checked %zu scripts and flagged %zu as suspicious.", total, flagged);
+  log_info("Startup scan finished: checked %zu scripts and flagged %zu as suspicious.", total, flagged);
   return true;
 }
 
@@ -1320,7 +1320,7 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   bool log_ev = false;
   { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_actions; }
   if (log_ev) {
-    const char* action = redacted_only ? "Redacted an untrusted response for" : "Blocked an untrusted action for";
+    const char* action = redacted_only ? "Redacted response to" : "Blocked response to";
     log_warn("%s dialog #%u (source: '%.*s').", action, static_cast<unsigned>(dialog_id),
         static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
   }
@@ -1341,10 +1341,10 @@ void dg_standalone::core::record_script_url(const detected_url& url, std::string
 
   g_script_url_count.fetch_add(1, std::memory_order_relaxed);
   const std::string script_name = script_name_from_context(source);
-  log_warn("Found a web address in '%s' (%s): %s.", script_name.c_str(),
+  log_warn("Found a URL in '%s' (%s): %s.", script_name.c_str(),
       url.layer.empty() ? "script source" : url.layer.c_str(), url.url.c_str());
   send_script_url_notice(script_name, url.url);
-  show_alert(true, "DialogGuard found a web address in a script.");
+  show_alert(true, "DialogGuard found a URL in a Lua script.");
 }
 
 std::uint64_t dg_standalone::core::blocked_count() { return g_blocked_count.load(std::memory_order_relaxed); }

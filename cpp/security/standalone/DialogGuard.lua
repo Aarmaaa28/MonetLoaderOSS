@@ -27,7 +27,7 @@ local function build_settings_window()
   local ok = pcall(function()
     assert(type(imgui.OnFrame) == 'function' and imgui.PushStyleVarVec2 ~= nil
         and imgui.PushStyleVarFloat ~= nil and imgui.PushStyleColor ~= nil
-        and imgui.BeginTabBar ~= nil, 'This version of mimgui is missing controls DialogGuard needs.')
+        and imgui.BeginTabBar ~= nil, "This version of mimgui doesn't provide all the controls DialogGuard needs.")
 
     window_open = imgui.new.bool(false)
     protection_enabled = imgui.new.bool(false)
@@ -157,7 +157,7 @@ local function build_settings_window()
         else
           imgui.TextColored(palette.muted, 'Protection is off')
         end
-        imgui.TextDisabled('Settings save as you change them. Save each custom list when you are done.')
+        imgui.TextDisabled('Settings are saved automatically. Save each custom list after editing it.')
         imgui.Separator()
 
         if imgui.BeginTabBar('##dialogguard_tabs') then
@@ -183,42 +183,42 @@ local function build_settings_window()
             if imgui.Checkbox('Protect client-side dialog APIs', protect_client_dialog_api) then
               guard_api.set_client_dialog_api_protection(protect_client_dialog_api[0])
             end
-            imgui.TextDisabled('Block cancels the response. Redact sends it with the text replaced.')
+            imgui.TextDisabled('Block prevents the response from being sent. Redact sends it with the input replaced by [REDACTED].')
             imgui.EndTabItem()
           end
 
           if imgui.BeginTabItem('Monitoring') then
-            section_heading('Script scanning', 'Review flagged scripts and choose what happens next.')
+            section_heading('Script scanning', 'Choose what to scan and what to do when a script is flagged.')
             if imgui.Checkbox('Scan Lua scripts at startup', scan_scripts_at_startup) then
               guard_api.set_scan_scripts_at_startup(scan_scripts_at_startup[0])
             end
-            if imgui.Checkbox('Continue monitoring after startup', continue_monitoring) then
+            if imgui.Checkbox('Continue monitoring after the startup scan', continue_monitoring) then
               guard_api.set_continue_monitoring(continue_monitoring[0])
             end
-            imgui.TextDisabled('Protection pauses after the startup scan while queued script unloads finish.')
+            imgui.TextDisabled('With startup scanning on and continued monitoring off, protection pauses after the scan. Queued unloads are still handled.')
             imgui.Spacing()
             if imgui.Checkbox('Automatically unload flagged scripts', auto_unload_flagged_scripts) then
               guard_api.set_auto_unload_flagged_scripts(auto_unload_flagged_scripts[0])
             end
             imgui.Spacing()
-            section_heading('Alerts and logs', 'Choose which alerts to show and actions to log.')
+            section_heading('Alerts and logs', 'Choose which alerts to show and whether to log blocked actions.')
             if imgui.Checkbox('Show security alerts', show_alerts) then
               guard_api.set_show_alerts(show_alerts[0])
             end
             if imgui.Checkbox('Log blocked dialog actions', log_blocked_actions) then
               guard_api.set_log_blocked_actions(log_blocked_actions[0])
             end
-            imgui.TextDisabled('URLs in alerts and logs may include private information from query strings.')
+            imgui.TextDisabled('SA-MP chat messages and logs include full URLs, which may contain sensitive query parameters.')
             imgui.EndTabItem()
           end
 
           if imgui.BeginTabItem('Lists') then
-            section_heading('Custom lists', 'Separate entries with commas, then save each list.')
+            section_heading('Custom lists', 'Enter entries separated by commas, then save each list.')
             edit_list('trusted_scripts', 'Trusted scripts',
-                'File names, paths, or SHA-256 hashes to skip during inspection.',
+                'File names, paths, or SHA-256 hashes of scripts to trust.',
                 trusted_scripts, 74, guard_api.set_trusted_scripts)
-            edit_list('sensitive_keywords', 'Sensitive words',
-                'Words that help identify dialogs containing private information.',
+            edit_list('sensitive_keywords', 'Sensitive keywords',
+                'Words used to identify dialogs that may contain sensitive information.',
                 sensitive_keywords, 74, guard_api.set_sensitive_keywords)
             edit_list('protected_dialog_ids', 'Protected dialog IDs',
                 'Additional dialog IDs to protect (0–32767).',
@@ -228,14 +228,14 @@ local function build_settings_window()
 
           if imgui.BeginTabItem('About') then
             section_heading('DialogGuard', 'Protect SA-MP dialogs and scan Lua scripts.')
-            imgui.TextWrapped('Use /dgd to reopen this window. You can also edit DialogGuard.json directly.')
+            imgui.TextWrapped('Use /dgd to reopen this window, or edit DialogGuard.json directly.')
             imgui.Spacing()
-            imgui.Text('Script URLs found: %d', guard_api.script_url_count())
-            imgui.TextWrapped("DialogGuard only scans script text; it doesn't inspect or block live network or TLS traffic.")
+            imgui.Text('URLs found in scripts: %d', guard_api.script_url_count())
+            imgui.TextWrapped("DialogGuard scans script text only. It doesn't inspect or block network requests or TLS traffic.")
             if paused_after_scan then
-              imgui.TextWrapped('The startup scan is finished. Resume protection here, or keep monitoring on to catch scripts loaded later.')
+              imgui.TextWrapped('The startup scan is complete. Resume protection here, or enable continued monitoring to catch scripts loaded later.')
             else
-              imgui.TextWrapped('If a trusted script gets flagged, you can turn off automatic unloading in Monitoring.')
+              imgui.TextWrapped('If DialogGuard flags a trusted script, turn off automatic unloading in Monitoring.')
             end
             imgui.EndTabItem()
           end
@@ -332,9 +332,9 @@ function main()
   end
   if not guard_api then
     sampRegisterChatCommand('dgd', function()
-      sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log and restart the game.", 0xF1C40F)
+      sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log, then restart the game.", 0xF1C40F)
     end)
-    sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log and restart the game.", 0xF1C40F)
+    sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log, then restart the game.", 0xF1C40F)
     return
   end
 
@@ -345,7 +345,7 @@ function main()
     end)
   else
     sampRegisterChatCommand('dgd', function()
-      sampAddChatMessage(chat_prefix .. 'Install mimgui to open the settings window.', 0xF1C40F)
+      sampAddChatMessage(chat_prefix .. 'Install mimgui to use the settings window.', 0xF1C40F)
     end)
     sampAddChatMessage(chat_prefix .. "The settings window isn't available. You can change settings in DialogGuard.json.", 0xF1C40F)
   end

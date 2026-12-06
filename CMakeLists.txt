@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21.0)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
-# ------ Project ------
+# Project setup
 project(DialogGuard VERSION 1.0.0)
 
 # Preserve size flags on dependencies; scope stricter project warnings to DialogGuard.
@@ -13,7 +13,7 @@ add_compile_options(
     -g0
 )
 
-# LibreSSL (static crypto for SHA-256 whitelist/scanning)
+# Use static LibreSSL for SHA-256 script checks.
 set(LIBRESSL_APPS OFF)
 set(LIBRESSL_TESTS OFF)
 add_subdirectory(lib/libressl)
@@ -29,10 +29,10 @@ elseif(ANDROID_ABI STREQUAL "arm64-v8a")
         cpp/hook/backend64/And64InlineHook.cpp
     )
 else()
-    message(FATAL_ERROR "DialogGuard supports armeabi-v7a and arm64-v8a only (got '${ANDROID_ABI}').")
+    message(FATAL_ERROR "DialogGuard supports only armeabi-v7a and arm64-v8a (got '${ANDROID_ABI}').")
 endif()
 
-# ------ Standalone Universal DialogGuard (libDialogGuard.so) ------
+# Build the standalone DialogGuard shared library.
 add_library(DialogGuard SHARED
     cpp/security/standalone/DialogGuardCore.cpp
     cpp/security/standalone/DialogGuardHooks.cpp
