@@ -25,7 +25,6 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
-#include <jni.h>
 #endif
 
 namespace {
@@ -301,29 +300,25 @@ std::string script_name_from_context(std::string_view context)
 
 void send_url_alert(std::string_view script_name, std::string_view url, bool blocked)
 {
-  const std::string lead = blocked ? "Blocked an HTTP or HTTPS request from " : "Found an HTTP or HTTPS URL in ";
-  const std::uint32_t color = blocked ? kSampChatBlockedColor : kSampChatWarningColor;
-  std::string message = lead + std::string(script_name) + ": ";
+  // Exactly one chat message per URL: a long URL never splits into a second
+  // "URL:" line whose tail fragment is not a URL by itself.
+  std::string message = blocked ? "Blocked URL: " : "URL found: ";
   if (message.size() + url.size() <= kSampChatBodyLimit) {
     message.append(url);
-    dg_standalone::core::samp_add_chat_message(message, color);
-    return;
+  } else {
+    const std::string_view host = url_host(url);
+    message.assign(blocked ? "Blocked request to " : "Found a URL at ");
+    message.append(host.empty() ? std::string_view("an unknown host") : host);
+    // 28 = " ()" plus the 25-character log pointer appended below.
+    if (!script_name.empty() && message.size() + script_name.size() + 28 <= kSampChatBodyLimit) {
+      message.append(" (");
+      message.append(script_name);
+      message.push_back(')');
+    }
+    message.append(". Full URL is in the log.");
   }
-
   if (message.size() > kSampChatBodyLimit) message.resize(kSampChatBodyLimit);
-  dg_standalone::core::samp_add_chat_message(message, color);
-  const std::string url_lead = "URL: ";
-  const std::size_t chunk_size = kSampChatBodyLimit - url_lead.size();
-  constexpr std::size_t max_url_chunks = 3;
-  const std::size_t visible_size = std::min(url.size(), chunk_size * max_url_chunks);
-  for (std::size_t offset = 0; offset < visible_size; offset += chunk_size) {
-    std::string part = url_lead;
-    part.append(url.substr(offset, std::min(chunk_size, visible_size - offset)));
-    dg_standalone::core::samp_add_chat_message(part, color);
-  }
-  if (visible_size < url.size()) {
-    dg_standalone::core::samp_add_chat_message("URL details were truncated.", color);
-  }
+  dg_standalone::core::samp_add_chat_message(message, blocked ? kSampChatBlockedColor : kSampChatWarningColor);
 }
 
 // ------ Config & Storage Discovery ------
@@ -1291,15 +1286,13 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   if (is_chunk_trusted(label, result.sha256_hex)) return result;
 
   const std::string_view source(data, len);
-  const script_api_tokens api_tokens = find_script_api_tokens(source);
-  result.has_dialog_hook = api_tokens.has_dialog_hook;
-  result.uses_network_api = api_tokens.uses_network_api;
+  const script_api_tokens tokens = find_script_api_tokens(source);
   result.urls = extract_urls(source, "script");
 
   if (!result.urls.empty()) {
     result.suspicious = true;
     result.reason = "The script contains an HTTP or HTTPS URL.";
-  } else if (result.has_dialog_hook && result.uses_network_api) {
+  } else if (tokens.has_dialog_hook && tokens.uses_network_api) {
     result.suspicious = true;
     result.reason = "The script combines dialog-related APIs with network requests.";
   }

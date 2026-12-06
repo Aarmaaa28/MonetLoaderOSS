@@ -29,8 +29,6 @@ struct detected_url {
 
 struct inspection_result {
   bool suspicious { false };
-  bool has_dialog_hook { false };
-  bool uses_network_api { false };
   std::string reason;
   std::string sha256_hex;
   std::vector<detected_url> urls;
@@ -59,7 +57,7 @@ namespace core {
 void set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path);
 void set_toast_callback(void (*fn)(bool long_duration, const char* msg));
 void set_samp_chat_message_callback(void (*fn)(std::string_view text, std::uint32_t color));
-void samp_add_chat_message(std::string_view text, std::uint32_t color = 0xFFFFFF);
+void samp_add_chat_message(std::string_view text, std::uint32_t color);
 void report_suspicious_script(std::string_view context);
 
 void init();

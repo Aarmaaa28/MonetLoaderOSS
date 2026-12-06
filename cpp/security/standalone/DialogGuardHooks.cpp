@@ -21,14 +21,12 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
-#include <netdb.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace {
 
@@ -1249,7 +1247,7 @@ int h_luaL_loadbufferx(lua_State* L, const char* buff, size_t sz, const char* na
   try {
     if (!inspect_runtime_chunk(L, buff, sz, label, res)) return LUA_ERRSYNTAX;
   } catch (...) {
-    if (g_lua.pushstring) g_lua.pushstring(L, "DialogGuard could not inspect Lua input.");
+    push_lua_input_error(L);
     return LUA_ERRMEM;
   }
   const int status = o_luaL_loadbufferx(L, buff, sz, name, mode);
@@ -1273,7 +1271,7 @@ int h_luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* nam
   try {
     if (!inspect_runtime_chunk(L, buff, sz, label, res)) return LUA_ERRSYNTAX;
   } catch (...) {
-    if (g_lua.pushstring) g_lua.pushstring(L, "DialogGuard could not inspect Lua input.");
+    push_lua_input_error(L);
     return LUA_ERRMEM;
   }
   const int status = o_luaL_loadbuffer(L, buff, sz, name);
