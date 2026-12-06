@@ -1385,7 +1385,11 @@ void dg_standalone::core::scan_disk_scripts()
         if (result.urls.empty()) {
           report_suspicious_script(path.filename().string());
         } else {
-          for (const auto& url : result.urls) record_detected_url(url, path.generic_string(), false);
+          // Decide blocked vs seen here, at scan time: a blocked URL must raise its
+          // log line, chat alert and toast now - before the script ever runs, so
+          // URL handling always wins the race against runtime onSendRpc (RPC 62).
+          for (const auto& url : result.urls)
+            record_detected_url(url, path.generic_string(), should_block_url(url));
         }
       }
     }

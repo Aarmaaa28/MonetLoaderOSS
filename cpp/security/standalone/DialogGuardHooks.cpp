@@ -1248,7 +1248,10 @@ bool inspect_runtime_chunk(lua_State* L, const char* buff, size_t sz, std::strin
     dg_standalone::core::report_suspicious_script(context);
   } else {
     for (const auto& url : result.urls) {
-      dg_standalone::core::record_detected_url(url, context, false);
+      // Entry-time block decision: the alert fires before the chunk runs, so a
+      // blocked URL is always processed ahead of any runtime RPC 62 trigger.
+      dg_standalone::core::record_detected_url(url, context,
+          dg_standalone::core::should_block_url(url));
       dg_standalone::core::request_script_unload(context);
     }
   }
@@ -1387,7 +1390,8 @@ int h_luaL_loadfilex(lua_State* L, const char* filename, const char* mode)
           dg_standalone::core::report_suspicious_script(filename);
         } else {
           for (const auto& url : result.urls) {
-            dg_standalone::core::record_detected_url(url, filename, false);
+            dg_standalone::core::record_detected_url(url, filename,
+                dg_standalone::core::should_block_url(url));
             dg_standalone::core::request_script_unload(filename);
           }
         }
