@@ -18,14 +18,26 @@ set(LIBRESSL_APPS OFF)
 set(LIBRESSL_TESTS OFF)
 add_subdirectory(lib/libressl)
 
+# Compile only the inline-hook backend used by this Android ABI.
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(DIALOGGUARD_HOOK_BACKEND_SOURCES
+        cpp/hook/backend32/inlineHook.c
+        cpp/hook/backend32/relocate.c
+    )
+elseif(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(DIALOGGUARD_HOOK_BACKEND_SOURCES
+        cpp/hook/backend64/And64InlineHook.cpp
+    )
+else()
+    message(FATAL_ERROR "DialogGuard supports armeabi-v7a and arm64-v8a only (got '${ANDROID_ABI}').")
+endif()
+
 # ------ Standalone Universal DialogGuard (libDialogGuard.so) ------
 add_library(DialogGuard SHARED
     cpp/security/standalone/DialogGuardCore.cpp
     cpp/security/standalone/DialogGuardHooks.cpp
     cpp/security/standalone/DialogGuardMain.cpp
-    cpp/hook/backend32/inlineHook.c
-    cpp/hook/backend32/relocate.c
-    cpp/hook/backend64/And64InlineHook.cpp
+    ${DIALOGGUARD_HOOK_BACKEND_SOURCES}
     cpp/hook/monethook.cpp
     lib/raknet/BitStream.cpp
     lib/raknet/DS_HuffmanEncodingTree.cpp

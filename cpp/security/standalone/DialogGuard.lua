@@ -2,62 +2,253 @@ script_name('DialogGuard')
 script_author('Aarmaaa28')
 script_version('1.0.0')
 script_version_number(1)
-script_description('DialogGuard settings and automatic unloading for flagged scripts.')
+script_description('SA-MP dialog protection and script scanning.')
 
 local chat_prefix = '{FFFFFF}[DialogGuard] {FF6B6B}'
 local guard_api
 local imgui
+local ffi
 local window_open
 local protection_enabled
-local automatic_unload
-local block_detected_urls
-local dialog_protection_mode
-local dialog_response_action
+local protect_client_dialog_api
+local show_alerts
+local log_blocked_actions
+local scan_scripts_at_startup
+local continue_monitoring
+local auto_unload_flagged_scripts
+local protection_mode
+local response_action
+local trusted_scripts
+local sensitive_keywords
+local protected_dialog_ids
 
-local imgui_ok, imgui_module = pcall(require, 'mimgui')
-if imgui_ok and type(imgui_module) == 'table' then
-  imgui = imgui_module
-  local ui_ok = pcall(function()
+local function build_settings_window()
+  if not imgui then return end
+  local ok = pcall(function()
+    assert(type(imgui.OnFrame) == 'function' and imgui.PushStyleVarVec2 ~= nil
+        and imgui.PushStyleVarFloat ~= nil and imgui.PushStyleColor ~= nil
+        and imgui.BeginTabBar ~= nil, 'This version of mimgui is missing controls DialogGuard needs.')
+
     window_open = imgui.new.bool(false)
     protection_enabled = imgui.new.bool(false)
-    automatic_unload = imgui.new.bool(true)
-    block_detected_urls = imgui.new.bool(true)
-    dialog_protection_mode = imgui.new.int(3)
-    dialog_response_action = imgui.new.int(0)
+    protect_client_dialog_api = imgui.new.bool(true)
+    show_alerts = imgui.new.bool(true)
+    log_blocked_actions = imgui.new.bool(true)
+    scan_scripts_at_startup = imgui.new.bool(true)
+    continue_monitoring = imgui.new.bool(false)
+    auto_unload_flagged_scripts = imgui.new.bool(true)
+    protection_mode = imgui.new.int(3)
+    response_action = imgui.new.int(0)
+    trusted_scripts = imgui.new.char[8192]()
+    sensitive_keywords = imgui.new.char[8192]()
+    protected_dialog_ids = imgui.new.char[2048]()
 
-    imgui.OnFrame(function()
+    local palette = {
+      text = imgui.ImVec4(0.89, 0.93, 0.98, 1.00),
+      muted = imgui.ImVec4(0.52, 0.61, 0.71, 1.00),
+      accent = imgui.ImVec4(0.29, 0.82, 0.76, 1.00),
+      success = imgui.ImVec4(0.40, 0.85, 0.63, 1.00),
+      warning = imgui.ImVec4(0.98, 0.73, 0.35, 1.00),
+      panel = imgui.ImVec4(0.08, 0.12, 0.18, 1.00),
+      frame = imgui.ImVec4(0.10, 0.16, 0.23, 1.00),
+      frame_hovered = imgui.ImVec4(0.14, 0.23, 0.31, 1.00),
+      frame_active = imgui.ImVec4(0.17, 0.29, 0.36, 1.00),
+      button = imgui.ImVec4(0.10, 0.31, 0.32, 1.00),
+      button_hovered = imgui.ImVec4(0.13, 0.43, 0.43, 1.00),
+      button_active = imgui.ImVec4(0.16, 0.52, 0.49, 1.00)
+    }
+
+    local theme_colors = {
+      { imgui.Col.Text, palette.text },
+      { imgui.Col.TextDisabled, palette.muted },
+      { imgui.Col.WindowBg, imgui.ImVec4(0.045, 0.065, 0.095, 0.98) },
+      { imgui.Col.ChildBg, palette.panel },
+      { imgui.Col.PopupBg, imgui.ImVec4(0.07, 0.10, 0.15, 1.00) },
+      { imgui.Col.Border, imgui.ImVec4(0.20, 0.30, 0.39, 0.70) },
+      { imgui.Col.TitleBg, imgui.ImVec4(0.055, 0.085, 0.12, 1.00) },
+      { imgui.Col.TitleBgActive, imgui.ImVec4(0.08, 0.14, 0.19, 1.00) },
+      { imgui.Col.FrameBg, palette.frame },
+      { imgui.Col.FrameBgHovered, palette.frame_hovered },
+      { imgui.Col.FrameBgActive, palette.frame_active },
+      { imgui.Col.CheckMark, palette.accent },
+      { imgui.Col.SliderGrab, palette.accent },
+      { imgui.Col.SliderGrabActive, palette.success },
+      { imgui.Col.Button, palette.button },
+      { imgui.Col.ButtonHovered, palette.button_hovered },
+      { imgui.Col.ButtonActive, palette.button_active },
+      { imgui.Col.Header, imgui.ImVec4(0.10, 0.23, 0.28, 1.00) },
+      { imgui.Col.HeaderHovered, imgui.ImVec4(0.13, 0.34, 0.37, 1.00) },
+      { imgui.Col.HeaderActive, imgui.ImVec4(0.16, 0.43, 0.43, 1.00) },
+      { imgui.Col.Separator, imgui.ImVec4(0.19, 0.28, 0.36, 0.85) },
+      { imgui.Col.SeparatorHovered, palette.accent },
+      { imgui.Col.SeparatorActive, palette.accent },
+      { imgui.Col.Tab, imgui.ImVec4(0.08, 0.15, 0.20, 1.00) },
+      { imgui.Col.TabHovered, imgui.ImVec4(0.14, 0.34, 0.37, 1.00) },
+      { imgui.Col.TabActive, imgui.ImVec4(0.11, 0.27, 0.30, 1.00) }
+    }
+
+    local function push_theme()
+      imgui.PushStyleVarVec2(imgui.StyleVar.WindowPadding, imgui.ImVec2(18, 16))
+      imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding, imgui.ImVec2(11, 7))
+      imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing, imgui.ImVec2(10, 9))
+      imgui.PushStyleVarFloat(imgui.StyleVar.WindowRounding, 10)
+      imgui.PushStyleVarFloat(imgui.StyleVar.ChildRounding, 8)
+      imgui.PushStyleVarFloat(imgui.StyleVar.FrameRounding, 6)
+      imgui.PushStyleVarFloat(imgui.StyleVar.PopupRounding, 6)
+      imgui.PushStyleVarFloat(imgui.StyleVar.WindowBorderSize, 1)
+      imgui.PushStyleVarFloat(imgui.StyleVar.FrameBorderSize, 0)
+      for _, color in ipairs(theme_colors) do
+        imgui.PushStyleColor(color[1], color[2])
+      end
+    end
+
+    local function pop_theme()
+      imgui.PopStyleColor(#theme_colors)
+      imgui.PopStyleVar(9)
+    end
+
+    local function section_heading(title, description)
+      imgui.TextColored(palette.accent, title)
+      if description then imgui.TextDisabled(description) end
+      imgui.Spacing()
+    end
+
+    local function edit_list(id, label, description, buffer, height, save)
+      imgui.Text(label)
+      imgui.TextDisabled(description)
+      imgui.SetNextItemWidth(-1)
+      if imgui.InputTextMultiline then
+        imgui.InputTextMultiline('##' .. id, buffer, ffi.sizeof(buffer), imgui.ImVec2(0, height))
+      else
+        imgui.InputText('##' .. id, buffer, ffi.sizeof(buffer))
+      end
+      if imgui.Button('Save list##' .. id) then
+        save(ffi.string(buffer))
+      end
+      imgui.Separator()
+    end
+
+    local settings_frame = imgui.OnFrame(function()
       return window_open[0]
     end, function()
-      imgui.SetNextWindowSize(imgui.ImVec2(390, 0), imgui.Cond.FirstUseEver)
-      imgui.Begin('DialogGuard settings', window_open, imgui.WindowFlags.AlwaysAutoResize)
+      local screen_width, screen_height = getScreenResolution()
+      screen_width = tonumber(screen_width) or 800
+      screen_height = tonumber(screen_height) or 600
+      local width = math.min(560, math.max(320, screen_width - 32))
+      local height = math.min(640, math.max(360, screen_height - 40))
 
-      if imgui.Checkbox('Enable DialogGuard protection', protection_enabled) then
-        guard_api.set_enabled(protection_enabled[0])
-        dialog_protection_mode[0] = guard_api.mode()
+      imgui.SetNextWindowPos(imgui.ImVec2(screen_width / 2, screen_height / 2),
+          imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
+      imgui.SetNextWindowSize(imgui.ImVec2(width, height), imgui.Cond.FirstUseEver)
+      push_theme()
+
+      if imgui.Begin('DialogGuard', window_open, imgui.WindowFlags.NoCollapse) then
         protection_enabled[0] = guard_api.is_enabled()
-      end
-      if imgui.Checkbox('Automatically unload flagged scripts', automatic_unload) then
-        guard_api.set_auto_unload(automatic_unload[0])
-      end
-      if imgui.Checkbox('Block requests to detected URLs', block_detected_urls) then
-        guard_api.set_block_urls(block_detected_urls[0])
-      end
+        local paused_after_scan = guard_api.startup_scan_paused()
+        if paused_after_scan then
+          imgui.TextColored(palette.warning, 'Paused after the startup scan')
+          if imgui.Button('Resume protection') then
+            guard_api.set_enabled(true)
+            protection_enabled[0] = guard_api.is_enabled()
+            protection_mode[0] = guard_api.protection_mode()
+          end
+        elseif protection_enabled[0] then
+          imgui.TextColored(palette.success, 'Protection is active')
+        else
+          imgui.TextColored(palette.muted, 'Protection is off')
+        end
+        imgui.TextDisabled('Settings save as you change them. Save each custom list when you are done.')
+        imgui.Separator()
 
-      if imgui.ComboStr('Dialog protection', dialog_protection_mode,
-          'Off\0Password dialogs\0Sensitive input dialogs\0All server dialogs\0') then
-        guard_api.set_mode(dialog_protection_mode[0])
-        protection_enabled[0] = guard_api.is_enabled()
-      end
-      if imgui.ComboStr('Response action', dialog_response_action, 'Block\0Redact\0') then
-        guard_api.set_action(dialog_response_action[0])
-      end
+        if imgui.BeginTabBar('##dialogguard_tabs') then
+          if imgui.BeginTabItem('Protection') then
+            section_heading('Dialog protection', 'Choose which server dialogs to protect, or turn protection off.')
+            if imgui.Checkbox('Enable dialog protection', protection_enabled) then
+              guard_api.set_enabled(protection_enabled[0])
+              protection_enabled[0] = guard_api.is_enabled()
+              protection_mode[0] = guard_api.protection_mode()
+            end
+            imgui.Spacing()
+            section_heading('Server dialogs', 'Choose which server prompts to protect.')
+            imgui.SetNextItemWidth(-1)
+            if imgui.ComboStr('Protection mode', protection_mode,
+                'Off\0Password dialogs\0Sensitive input dialogs\0All server dialogs\0') then
+              guard_api.set_protection_mode(protection_mode[0])
+              protection_enabled[0] = guard_api.is_enabled()
+            end
+            imgui.SetNextItemWidth(-1)
+            if imgui.ComboStr('Response action', response_action, 'Block\0Redact sensitive text\0') then
+              guard_api.set_response_action(response_action[0])
+            end
+            if imgui.Checkbox('Protect client-side dialog APIs', protect_client_dialog_api) then
+              guard_api.set_client_dialog_api_protection(protect_client_dialog_api[0])
+            end
+            imgui.TextDisabled('Block cancels the response. Redact sends it with the text replaced.')
+            imgui.EndTabItem()
+          end
 
-      imgui.TextWrapped('DialogGuard ignores URLs on wearedevs.net and luaobfuscator.com, including their subdomains. Other HTTP or HTTPS URLs can trigger an alert. Automatic unloading affects only the script that triggered it.')
-      imgui.Text('Settings are saved to DialogGuard.json.')
+          if imgui.BeginTabItem('Monitoring') then
+            section_heading('Script scanning', 'Review flagged scripts and choose what happens next.')
+            if imgui.Checkbox('Scan Lua scripts at startup', scan_scripts_at_startup) then
+              guard_api.set_scan_scripts_at_startup(scan_scripts_at_startup[0])
+            end
+            if imgui.Checkbox('Continue monitoring after startup', continue_monitoring) then
+              guard_api.set_continue_monitoring(continue_monitoring[0])
+            end
+            imgui.TextDisabled('Protection pauses after the startup scan while queued script unloads finish.')
+            imgui.Spacing()
+            if imgui.Checkbox('Automatically unload flagged scripts', auto_unload_flagged_scripts) then
+              guard_api.set_auto_unload_flagged_scripts(auto_unload_flagged_scripts[0])
+            end
+            imgui.Spacing()
+            section_heading('Alerts and logs', 'Choose which alerts to show and actions to log.')
+            if imgui.Checkbox('Show security alerts', show_alerts) then
+              guard_api.set_show_alerts(show_alerts[0])
+            end
+            if imgui.Checkbox('Log blocked dialog actions', log_blocked_actions) then
+              guard_api.set_log_blocked_actions(log_blocked_actions[0])
+            end
+            imgui.TextDisabled('URLs in alerts and logs may include private information from query strings.')
+            imgui.EndTabItem()
+          end
+
+          if imgui.BeginTabItem('Lists') then
+            section_heading('Custom lists', 'Separate entries with commas, then save each list.')
+            edit_list('trusted_scripts', 'Trusted scripts',
+                'File names, paths, or SHA-256 hashes to skip during inspection.',
+                trusted_scripts, 74, guard_api.set_trusted_scripts)
+            edit_list('sensitive_keywords', 'Sensitive words',
+                'Words that help identify dialogs containing private information.',
+                sensitive_keywords, 74, guard_api.set_sensitive_keywords)
+            edit_list('protected_dialog_ids', 'Protected dialog IDs',
+                'Additional dialog IDs to protect (0–32767).',
+                protected_dialog_ids, 56, guard_api.set_protected_dialog_ids)
+            imgui.EndTabItem()
+          end
+
+          if imgui.BeginTabItem('About') then
+            section_heading('DialogGuard', 'Protect SA-MP dialogs and scan Lua scripts.')
+            imgui.TextWrapped('Use /dgd to reopen this window. You can also edit DialogGuard.json directly.')
+            imgui.Spacing()
+            imgui.Text('Script URLs found: %d', guard_api.script_url_count())
+            imgui.TextWrapped("DialogGuard only scans script text; it doesn't inspect or block live network or TLS traffic.")
+            if paused_after_scan then
+              imgui.TextWrapped('The startup scan is finished. Resume protection here, or keep monitoring on to catch scripts loaded later.')
+            else
+              imgui.TextWrapped('If a trusted script gets flagged, you can turn off automatic unloading in Monitoring.')
+            end
+            imgui.EndTabItem()
+          end
+          imgui.EndTabBar()
+        end
+      end
       imgui.End()
+      pop_theme()
     end)
+    settings_frame.HideCursor = false
+    settings_frame.LockPlayer = true
   end)
-  if not ui_ok then imgui = nil end
+  if not ok then imgui = nil end
 end
 
 local function normalize_path(path)
@@ -78,19 +269,74 @@ local function normalize_path(path)
   return (absolute and '/' or '') .. table.concat(parts, '/')
 end
 
+local function set_buffer(buffer, text)
+  local capacity = ffi.sizeof(buffer)
+  ffi.fill(buffer, capacity, 0)
+  text = tostring(text or '')
+  if capacity > 0 then ffi.copy(buffer, text, math.min(#text, capacity - 1)) end
+end
+
 local function refresh_settings()
   if not imgui or not guard_api then return end
   protection_enabled[0] = guard_api.is_enabled()
-  automatic_unload[0] = guard_api.auto_unload()
-  block_detected_urls[0] = guard_api.block_urls()
-  dialog_protection_mode[0] = guard_api.mode()
-  dialog_response_action[0] = guard_api.action()
+  protect_client_dialog_api[0] = guard_api.client_dialog_api_protection()
+  show_alerts[0] = guard_api.show_alerts()
+  log_blocked_actions[0] = guard_api.log_blocked_actions()
+  scan_scripts_at_startup[0] = guard_api.scan_scripts_at_startup()
+  continue_monitoring[0] = guard_api.continue_monitoring()
+  auto_unload_flagged_scripts[0] = guard_api.auto_unload_flagged_scripts()
+  protection_mode[0] = guard_api.protection_mode()
+  response_action[0] = guard_api.response_action()
+  set_buffer(trusted_scripts, guard_api.trusted_scripts())
+  set_buffer(sensitive_keywords, guard_api.sensitive_keywords())
+  set_buffer(protected_dialog_ids, guard_api.protected_dialog_ids())
 end
 
 function main()
-  while not rawget(_G, 'dialog_guard') do wait(250) end
-  guard_api = rawget(_G, 'dialog_guard')
+  local imgui_ok, imgui_module = pcall(require, 'mimgui')
+  local ffi_ok, ffi_module = pcall(require, 'ffi')
+  if imgui_ok and ffi_ok and type(imgui_module) == 'table' then
+    imgui = imgui_module
+    ffi = ffi_module
+    build_settings_window()
+  end
+
+  for _ = 1, 360 do
+    guard_api = rawget(_G, 'dialog_guard')
+    if type(guard_api) == 'table' then break end
+    wait(250)
+  end
   while not isSampAvailable() do wait(0) end
+
+  local api_version = type(guard_api) == 'table' and tonumber(guard_api.version) or nil
+  local required_api_functions = {
+    'is_enabled', 'startup_scan_paused', 'set_enabled',
+    'client_dialog_api_protection', 'set_client_dialog_api_protection',
+    'show_alerts', 'set_show_alerts', 'log_blocked_actions', 'set_log_blocked_actions',
+    'scan_scripts_at_startup', 'set_scan_scripts_at_startup', 'continue_monitoring',
+    'set_continue_monitoring', 'auto_unload_flagged_scripts', 'set_auto_unload_flagged_scripts',
+    'protection_mode', 'set_protection_mode', 'response_action', 'set_response_action',
+    'trusted_scripts', 'set_trusted_scripts', 'sensitive_keywords', 'set_sensitive_keywords',
+    'protected_dialog_ids', 'set_protected_dialog_ids', 'script_url_count',
+    'take_script_unload', 'finish_script_unload'
+  }
+  if api_version and api_version >= 6 then
+    for _, name in ipairs(required_api_functions) do
+      if type(guard_api[name]) ~= 'function' then
+        guard_api = nil
+        break
+      end
+    end
+  else
+    guard_api = nil
+  end
+  if not guard_api then
+    sampRegisterChatCommand('dgd', function()
+      sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log and restart the game.", 0xF1C40F)
+    end)
+    sampAddChatMessage(chat_prefix .. "DialogGuard couldn't load. Check the AML log and restart the game.", 0xF1C40F)
+    return
+  end
 
   if imgui then
     sampRegisterChatCommand('dgd', function()
@@ -98,24 +344,35 @@ function main()
       window_open[0] = not window_open[0]
     end)
   else
-    sampAddChatMessage(chat_prefix .. 'Settings UI unavailable; security monitoring remains active.', 0xF1C40F)
+    sampRegisterChatCommand('dgd', function()
+      sampAddChatMessage(chat_prefix .. 'Install mimgui to open the settings window.', 0xF1C40F)
+    end)
+    sampAddChatMessage(chat_prefix .. "The settings window isn't available. You can change settings in DialogGuard.json.", 0xF1C40F)
   end
 
   while true do
     wait(200)
-    local unload_request = guard_api.take_unload_request()
+    local unload_request = guard_api.take_script_unload()
     while unload_request do
       local requested_path = normalize_path(unload_request)
-      for _, loaded_script in ipairs(script.list()) do
-        if loaded_script ~= script.this and not loaded_script.dead
-            and normalize_path(loaded_script.path) == requested_path then
-          local script_name = loaded_script.name
-          loaded_script:unload()
-          sampAddChatMessage(chat_prefix .. 'Queued ' .. script_name .. ' for unloading after a security alert.', 0xFF6B6B)
-          break
+      local loaded_name
+      local unload_succeeded = pcall(function()
+        for _, loaded_script in ipairs(script.list()) do
+          if loaded_script ~= script.this and not loaded_script.dead
+              and normalize_path(loaded_script.path) == requested_path then
+            loaded_name = loaded_script.name or requested_path
+            loaded_script:unload()
+            break
+          end
         end
+      end)
+      guard_api.finish_script_unload()
+      if not unload_succeeded then
+        sampAddChatMessage(chat_prefix .. "Couldn't unload the flagged script.", 0xFF6B6B)
+      elseif loaded_name then
+        sampAddChatMessage(chat_prefix .. 'Unloading ' .. loaded_name .. '.', 0xFF6B6B)
       end
-      unload_request = guard_api.take_unload_request()
+      unload_request = guard_api.take_script_unload()
     end
   end
 end

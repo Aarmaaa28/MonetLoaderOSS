@@ -7,8 +7,7 @@
 
 namespace dg_standalone::detail {
 
-// Lua readers may return arbitrarily sized chunks. Capture every byte before replaying
-// the stream so inspection and the original loader see the same input.
+// Keep the full input so both the scanner and the original Lua loader see the same bytes.
 inline bool drain_lua_reader(lua_State* state, lua_Reader reader, void* data, std::string& output) noexcept
 {
   output.clear();

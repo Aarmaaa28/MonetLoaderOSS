@@ -41,7 +41,7 @@ void start_once()
       const char* dr = g_aml->GetAndroidDataRootPath();
       const char* cp = g_aml->GetConfigPath();
       dg_standalone::core::set_aml_paths(dp ? dp : "", dr ? dr : "", cp ? cp : "");
-      dg_standalone::core::set_toast_callback(toast_via_aml);
+      dg_standalone::core::set_alert_callback(toast_via_aml);
     }
   }
   if (aml_handle) dlclose(aml_handle);
@@ -60,14 +60,22 @@ __attribute__((constructor)) void dg_on_so_load()
 int api_is_enabled() { return dg_standalone::core::is_enabled() ? 1 : 0; }
 int api_get_mode() { return static_cast<int>(dg_standalone::core::get_mode()); }
 int api_get_action() { return static_cast<int>(dg_standalone::core::get_action()); }
-int api_protect_clientside_api() { return dg_standalone::core::protect_clientside_api() ? 1 : 0; }
+int api_protect_client_dialog_api() { return dg_standalone::core::protect_client_dialog_api() ? 1 : 0; }
 uint64_t api_get_blocked_count() { return dg_standalone::core::blocked_count(); }
 uint64_t api_get_redacted_count() { return dg_standalone::core::redacted_count(); }
 uint64_t api_get_scanned_scripts_count() { return dg_standalone::core::scanned_scripts_count(); }
 uint64_t api_get_flagged_scripts_count() { return dg_standalone::core::flagged_scripts_count(); }
 void api_reload_config() { dg_standalone::core::reload_config(); }
 int api_is_active_dialog_protected() { return dg_standalone::core::should_protect_active_dialog() ? 1 : 0; }
-uint64_t api_get_detected_urls_count() { return dg_standalone::core::detected_urls_count(); }
+uint64_t api_get_captured_webhooks_count() { return 0; }
+
+int api_get_last_captured_webhook(char* url_out, size_t url_cap)
+{
+  if (url_out && url_cap > 0) url_out[0] = '\0';
+  return 0;
+}
+
+uint64_t api_get_detected_urls_count() { return dg_standalone::core::script_url_count(); }
 
 int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, size_t reason_cap)
 {
@@ -81,7 +89,7 @@ int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, siz
 
 int api_get_last_detected_url(char* url_out, size_t url_cap)
 {
-  std::string url = dg_standalone::core::last_detected_url();
+  std::string url = dg_standalone::core::last_script_url();
   if (url.empty()) {
     if (url_out && url_cap > 0) url_out[0] = '\0';
     return 0;
@@ -99,7 +107,7 @@ const DialogGuardAPI g_api {
   api_is_enabled,
   api_get_mode,
   api_get_action,
-  api_protect_clientside_api,
+  api_protect_client_dialog_api,
   api_get_blocked_count,
   api_get_redacted_count,
   api_get_scanned_scripts_count,
@@ -107,6 +115,8 @@ const DialogGuardAPI g_api {
   api_reload_config,
   api_inspect_lua_buffer,
   api_is_active_dialog_protected,
+  api_get_captured_webhooks_count,
+  api_get_last_captured_webhook,
   api_get_detected_urls_count,
   api_get_last_detected_url
 };

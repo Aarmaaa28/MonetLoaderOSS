@@ -2,9 +2,7 @@
 #include <cstddef>
 #include <cctype>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <jni.h>
 
 namespace aml {
@@ -50,13 +48,6 @@ class ModInfo {
   char szAuthor[48];
   ModVersion version;
 };
-
-inline void* GetInterface(const char* szInterfaceName)
-{
-  typedef void* (*GetInterfaceFn)(const char*);
-  auto getInterfaceFn = (GetInterfaceFn)dlsym((void*)dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD), "GetInterface");
-  return getInterfaceFn ? getInterfaceFn(szInterfaceName) : nullptr;
-}
 
 class IAML {
   public:
@@ -161,13 +152,3 @@ class IAML {
   inline void SetVtable(void* ptr, void** vtable) { *(void***)ptr = vtable; }
 };
 }
-
-#define AML_MYMOD(_guid, _name, _major, _minor, _patch, _author)                                           \
-  static ::aml::ModInfo amlModInfo(#_guid, #_name, _major, _minor, _patch, #_author);                      \
-  extern "C" __attribute__((visibility("default"))) ::aml::ModInfo* __GetModInfo() { return &amlModInfo; } \
-  static ::aml::IAML* amlInterface = (::aml::IAML*)::aml::GetInterface("AMLInterface");
-
-#define AML_NEEDGAME(_pkg_name) \
-  extern "C" __attribute__((visibility("default"))) const char* __INeedASpecificGame() { return #_pkg_name; }
-
-#define AML_ENTRYPOINT() extern "C" __attribute__((visibility("default"))) void OnModLoad()
