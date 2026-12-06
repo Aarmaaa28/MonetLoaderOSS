@@ -870,20 +870,12 @@ void dg_standalone::core::on_server_hide_dialog()
   g_dialog.text.clear();
 }
 
-void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
-{
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (g_dialog.active && g_dialog.active_dialog_id == static_cast<std::int16_t>(dialog_id)) {
-    g_dialog.active = false;
-  }
-}
-
-bool dg_standalone::core::should_protect_active_dialog()
+bool dg_standalone::core::should_protect_dialog_response(std::uint16_t dialog_id)
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
   if (!g_samp_tracker_active.load(std::memory_order_acquire)) return g_config.fail_closed_when_samp_unhooked;
-  if (!g_dialog.active) return false;
+  if (!g_dialog.active || g_dialog.active_dialog_id != static_cast<std::int16_t>(dialog_id)) return false;
   if (!g_config.protected_dialog_ids.empty()
       && g_config.protected_dialog_ids.count(g_dialog.active_dialog_id) > 0) return true;
   if (g_config.mode == protection_mode::all_server) return true;
@@ -919,6 +911,16 @@ bool dg_standalone::core::should_protect_active_dialog()
     if (has_kw(cap, kw) || has_kw(txt, kw)) return true;
   }
   return false;
+}
+
+bool dg_standalone::core::should_protect_active_dialog()
+{
+  std::int16_t active_id = -1;
+  {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (g_dialog.active) active_id = g_dialog.active_dialog_id;
+  }
+  return should_protect_dialog_response(static_cast<std::uint16_t>(active_id));
 }
 
 std::string dg_standalone::core::compute_sha256_bytes(const void* data, std::size_t len)

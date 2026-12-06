@@ -4,7 +4,6 @@
 #include "hook/monethook.h"
 #include "lua.h"
 #include "raknet/BitStream.h"
-#include "raknet/RakClientInterface.h"
 #include "raknet/RakNetTypes.h"
 #include "raknet/StringCompressor.h"
 #include "rapidjson/document.h"
@@ -19,7 +18,6 @@
 #include <dlfcn.h>
 #include <deque>
 #include <fstream>
-#include <limits>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -399,173 +397,88 @@ int lua_dg_samp_set_dialog_clientside(lua_State* L)
   return g_lua.gettop(L) - nargs;
 }
 
-bool call_sanitized_onSendRpc(lua_State* L, int orig_fn_idx, int rpc_id, int nargs)
+int lua_dg_send_dialog_response(lua_State* L)
 {
-  if (!L || nargs < 2 || g_lua.type(L, 2) != LUA_TUSERDATA
-      || (g_lua.checkstack && !g_lua.checkstack(L, nargs + 8))) return false;
-  const int original_top = g_lua.gettop(L);
-
-  auto call_no_results = [&](const char* function_name, auto push_arguments) {
-    const int base = g_lua.gettop(L);
-    g_lua.getfield(L, LUA_GLOBALSINDEX, function_name);
-    if (g_lua.type(L, -1) != LUA_TFUNCTION) {
-      g_lua.settop(L, base);
-      return false;
-    }
-    const int argument_count = push_arguments();
-    const bool succeeded = call_orig_pcall(L, argument_count, 0, 0) == LUA_OK;
-    g_lua.settop(L, base);
-    return succeeded;
-  };
-
-  g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetNewBitStream");
-  if (g_lua.type(L, -1) != LUA_TFUNCTION || call_orig_pcall(L, 0, 1, 0) != LUA_OK) {
-    g_lua.settop(L, original_top);
-    return false;
-  }
-  const int bitstream_index = g_lua.gettop(L);
-  if (g_lua.type(L, bitstream_index) != LUA_TUSERDATA) {
-    g_lua.settop(L, original_top);
-    return false;
-  }
-
-  std::uint16_t dialog_id = 0;
-  const bool reset_before_read = call_no_results("raknetBitStreamResetReadPointer", [&]() {
-    g_lua.pushvalue(L, 2);
-    return 1;
-  });
-  bool read_id = false;
-  if (reset_before_read) {
-    const int base = g_lua.gettop(L);
-    g_lua.getfield(L, LUA_GLOBALSINDEX, "raknetBitStreamReadInt16");
-    if (g_lua.type(L, -1) == LUA_TFUNCTION) {
-      g_lua.pushvalue(L, 2);
-      if (call_orig_pcall(L, 1, 1, 0) == LUA_OK && g_lua.type(L, -1) == LUA_TNUMBER) {
-        const lua_Integer value = g_lua.tointeger(L, -1);
-        if (value >= 0 && value <= std::numeric_limits<std::uint16_t>::max()) {
-          dialog_id = static_cast<std::uint16_t>(value);
-          read_id = true;
-        }
+  const int nargs = g_lua.gettop(L);
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER) {
+    const auto dialog_id = static_cast<std::uint16_t>(g_lua.tointeger(L, 1));
+    if (dg_standalone::core::should_protect_dialog_response(dialog_id)) {
+      const bool redact = dg_standalone::core::get_action() == dg_standalone::guard_action::redact
+          && nargs >= 4 && g_lua.type(L, 4) == LUA_TSTRING;
+      if (redact) {
+        g_lua.pushvalue(L, lua_upvalueindex(1));
+        g_lua.pushvalue(L, 1);
+        g_lua.pushinteger(L, 0);
+        g_lua.pushinteger(L, 0);
+        g_lua.pushstring(L, "[REDACTED]");
+        for (int i = 5; i <= nargs; ++i) g_lua.pushvalue(L, i);
+        call_orig_pcall(L, nargs, 0, 0);
       }
-    }
-    g_lua.settop(L, base);
-  }
-  const bool reset_after_read = call_no_results("raknetBitStreamResetReadPointer", [&]() {
-    g_lua.pushvalue(L, 2);
-    return 1;
-  });
-  if (!read_id || !reset_after_read) {
-    g_lua.settop(L, original_top);
-    return false;
-  }
-
-  auto write_field = [&](const char* function_name, auto push_value) {
-    return call_no_results(function_name, [&]() {
-      g_lua.pushvalue(L, bitstream_index);
-      push_value();
-      return 2;
-    });
-  };
-  const bool wrote_response = write_field("raknetBitStreamWriteInt16", [&]() { g_lua.pushinteger(L, dialog_id); });
-  const bool wrote_button = wrote_response
-      && write_field("raknetBitStreamWriteInt8", [&]() { g_lua.pushinteger(L, 0); });
-  const bool wrote_list_item = wrote_button
-      && write_field("raknetBitStreamWriteInt16", [&]() { g_lua.pushinteger(L, 0); });
-  const bool wrote_length = wrote_list_item
-      && write_field("raknetBitStreamWriteInt8", [&]() { g_lua.pushinteger(L, 10); });
-  const bool wrote_text = wrote_length
-      && write_field("raknetBitStreamWriteString", [&]() { g_lua.pushstring(L, "[REDACTED]"); });
-
-  bool sent = false;
-  if (wrote_text) {
-    g_lua.pushvalue(L, orig_fn_idx);
-    g_lua.pushinteger(L, rpc_id);
-    g_lua.pushvalue(L, bitstream_index);
-    for (int i = 3; i <= nargs; ++i) g_lua.pushvalue(L, i);
-    sent = call_orig_pcall(L, nargs, 0, 0) == LUA_OK;
-  }
-
-  call_no_results("raknetDeleteBitStream", [&]() {
-    g_lua.pushvalue(L, bitstream_index);
-    return 1;
-  });
-  g_lua.settop(L, original_top);
-  return sent;
-}
-
-int lua_dg_on_send_rpc_wrapper(lua_State* L)
-{
-  int nargs = g_lua.gettop(L);
-  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_DialogResponse
-      && dg_standalone::core::should_protect_active_dialog()) {
-    if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
-      const bool sanitized_and_sent = call_sanitized_onSendRpc(
-          L, lua_upvalueindex(1), RakNet::RPC_DialogResponse, nargs);
-      dg_standalone::core::record_blocked_event(lua_state_label(L), 0, sanitized_and_sent);
+      dg_standalone::core::record_blocked_event(lua_state_label(L), dialog_id, redact);
       return 0;
     }
-    dg_standalone::core::record_blocked_event(lua_state_label(L), 0, false);
-    return 0;
   }
-
   g_lua.pushvalue(L, lua_upvalueindex(1));
   for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
   if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
     g_lua.settop(L, nargs);
-    return 0;
+    g_lua.pushnil(L);
+    g_lua.pushstring(L, "DialogGuard could not forward the dialog response.");
+    return 2;
   }
   return g_lua.gettop(L) - nargs;
 }
 
-int lua_dg_add_event_handler(lua_State* L)
+int lua_dg_rpc_sender(lua_State* L)
 {
-  int nargs = g_lua.gettop(L);
-  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING && g_lua.type(L, 2) == LUA_TFUNCTION) {
-    size_t len = 0;
-    const char* name = g_lua.tolstring(L, 1, &len);
-    if (name && std::string_view(name, len) == "onSendRpc") {
+  const int nargs = g_lua.gettop(L);
+  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TNUMBER
+      && static_cast<int>(g_lua.tointeger(L, 1)) == RakNet::RPC_DialogResponse
+      && (g_lua.type(L, 2) == LUA_TUSERDATA || g_lua.type(L, 2) == LUA_TLIGHTUSERDATA)) {
+    // Calls the global Lua function name(bs, extra...) and leaves its results on
+    // the stack; the caller restores the top with settop(base) afterwards.
+    auto bs_call = [&](const char* name, int nresults, auto&& push_extra) {
+      g_lua.getfield(L, LUA_GLOBALSINDEX, name);
+      if (g_lua.type(L, -1) != LUA_TFUNCTION) return false;
       g_lua.pushvalue(L, 2);
-      g_lua.pushcclosure(L, lua_dg_on_send_rpc_wrapper, 1);
-      int wrapped_idx = g_lua.gettop(L);
-      g_lua.pushvalue(L, lua_upvalueindex(1));
-      g_lua.pushvalue(L, 1);
-      g_lua.pushvalue(L, wrapped_idx);
-      for (int i = 3; i <= nargs; ++i) g_lua.pushvalue(L, i);
-      call_orig_pcall(L, nargs, LUA_MULTRET, 0);
-      return g_lua.gettop(L) - wrapped_idx;
+      return call_orig_pcall(L, 1 + push_extra(), nresults, 0) == LUA_OK;
+    };
+    const int base = g_lua.gettop(L);
+    int dialog_id = -1;
+    if (bs_call("raknetBitStreamResetReadPointer", 0, [] { return 0; })
+        && bs_call("raknetBitStreamReadInt16", 1, [] { return 0; })
+        && g_lua.type(L, -1) == LUA_TNUMBER) {
+      dialog_id = static_cast<int>(g_lua.tointeger(L, -1));
+    }
+    g_lua.settop(L, base);
+    if (dialog_id >= 0 && dg_standalone::core::should_protect_dialog_response(static_cast<std::uint16_t>(dialog_id))) {
+      if (dg_standalone::core::get_action() == dg_standalone::guard_action::redact) {
+        // Rewrite the bitstream in place as a sanitized response.
+        bs_call("raknetBitStreamResetWritePointer", 0, [] { return 0; });
+        bs_call("raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, dialog_id); return 1; });
+        bs_call("raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
+        bs_call("raknetBitStreamWriteInt16", 0, [&] { g_lua.pushinteger(L, 0); return 1; });
+        bs_call("raknetBitStreamWriteInt8", 0, [&] { g_lua.pushinteger(L, 10); return 1; });
+        bs_call("raknetBitStreamWriteString", 0, [&] { g_lua.pushstring(L, "[REDACTED]"); return 1; });
+        g_lua.settop(L, base);
+        dg_standalone::core::record_blocked_event(lua_state_label(L), static_cast<std::uint16_t>(dialog_id), true);
+      } else {
+        dg_standalone::core::record_blocked_event(lua_state_label(L), static_cast<std::uint16_t>(dialog_id), false);
+        return 0;
+      }
     }
   }
   g_lua.pushvalue(L, lua_upvalueindex(1));
   for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
-  call_orig_pcall(L, nargs, LUA_MULTRET, 0);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    g_lua.pushnil(L);
+    g_lua.pushstring(L, "DialogGuard could not forward the RPC.");
+    return 2;
+  }
   return g_lua.gettop(L) - nargs;
-}
-
-int lua_dg_global_newindex(lua_State* L)
-{
-  if (g_lua.type(L, 2) == LUA_TSTRING && g_lua.type(L, 3) == LUA_TFUNCTION) {
-    size_t len = 0;
-    const char* key = g_lua.tolstring(L, 2, &len);
-    if (key && std::string_view(key, len) == "onSendRpc") {
-      g_lua.pushvalue(L, 2);
-      g_lua.pushvalue(L, 3);
-      g_lua.pushcclosure(L, lua_dg_on_send_rpc_wrapper, 1);
-      g_lua.rawset(L, 1);
-      return 0;
-    }
-  }
-  if (g_lua.type(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
-    g_lua.pushvalue(L, lua_upvalueindex(1));
-    g_lua.pushvalue(L, 1);
-    g_lua.pushvalue(L, 2);
-    g_lua.pushvalue(L, 3);
-    call_orig_pcall(L, 3, 0, 0);
-    return 0;
-  }
-  g_lua.pushvalue(L, 2);
-  g_lua.pushvalue(L, 3);
-  g_lua.rawset(L, 1);
-  return 0;
 }
 
 bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_view layer)
@@ -1099,32 +1012,11 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
   g_lua.settop(L, saved_top);
   patch_socket_metatables(L);
 
-  g_lua.getfield(L, LUA_GLOBALSINDEX, "addEventHandler");
-  bool has_ev = (g_lua.type(L, -1) == LUA_TFUNCTION);
-  g_lua.settop(L, saved_top);
-  g_lua.getfield(L, LUA_GLOBALSINDEX, "sampHasDialogRespond");
-  bool has_dlg = (g_lua.type(L, -1) == LUA_TFUNCTION);
-  g_lua.settop(L, saved_top);
-
-  if (has_ev || has_dlg) {
-    wrap_global("sampHasDialogRespond", lua_dg_samp_has_dialog_respond);
-    wrap_global("sampSetDialogClientside", lua_dg_samp_set_dialog_clientside);
-    wrap_global("addEventHandler", lua_dg_add_event_handler);
-
-    if (g_lua.getmetatable(L, LUA_GLOBALSINDEX) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
-      g_lua.getfield(L, -1, "__newindex");
-      g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
-      g_lua.setfield(L, -2, "__newindex");
-      g_lua.settop(L, saved_top);
-    } else {
-      g_lua.settop(L, saved_top);
-      g_lua.createtable(L, 0, 1);
-      g_lua.pushnil(L);
-      g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
-      g_lua.setfield(L, -2, "__newindex");
-      g_lua.setmetatable(L, LUA_GLOBALSINDEX);
-    }
-  }
+  wrap_global("sampSendDialogResponse", lua_dg_send_dialog_response);
+  wrap_global("raknetSendRpc", lua_dg_rpc_sender);
+  wrap_global("raknetSendRpcEx", lua_dg_rpc_sender);
+  wrap_global("sampHasDialogRespond", lua_dg_samp_has_dialog_respond);
+  wrap_global("sampSetDialogClientside", lua_dg_samp_set_dialog_clientside);
 
   g_lua.settop(L, saved_top);
   install_scope.commit();
@@ -1740,19 +1632,6 @@ void on_amlsamp_receive_rpc(int rpc_id, RakNet::BitStream* bs)
   if (rpc_id == RakNet::RPC_ScrShowDialog && bs) parse_show_dialog_bitstream(bs);
 }
 
-std::uintptr_t g_samp_start = 0, g_samp_end = 0, g_rci_offset = 0;
-
-monethook::hook<bool(RakClientInterface*, int*, RakNet::BitStream*, RakNet::PacketPriority, RakNet::PacketReliability, char, bool, RakNet::NetworkID, RakNet::BitStream*)> o_samp_rci_rpc;
-bool h_samp_rci_rpc(RakClientInterface* self, int* uniqueID, RakNet::BitStream* bs, RakNet::PacketPriority prio, RakNet::PacketReliability rel, char ch, bool ts, RakNet::NetworkID nid, RakNet::BitStream* reply)
-{
-  if (uniqueID && *uniqueID == RakNet::RPC_DialogResponse) {
-    std::uint16_t did = 0;
-    if (bs) { bs->ResetReadPointer(); bs->Read(did); bs->ResetReadPointer(); }
-    dg_standalone::core::on_client_dialog_response(did);
-  }
-  return o_samp_rci_rpc(self, uniqueID, bs, prio, rel, ch, ts, nid, reply);
-}
-
 monethook::hook<void(RakNet::Packet*, void*)> o_samp_receiveignorerpc;
 void h_samp_receiveignorerpc(RakNet::Packet* pkt, void* rakpeer)
 {
@@ -1769,29 +1648,6 @@ void h_samp_receiveignorerpc(RakNet::Packet* pkt, void* rakpeer)
     }
   }
   o_samp_receiveignorerpc(pkt, rakpeer);
-}
-
-monethook::hook<void*(char*, const char*, int, const char*, const char*)> o_samp_netgame_ctor;
-void* h_samp_netgame_ctor(char* self, const char* addr, int port, const char* nick, const char* pass)
-{
-  void* res = o_samp_netgame_ctor(self, addr, port, nick, pass);
-  if (self && g_rci_offset != 0) {
-    auto* rci = *reinterpret_cast<RakClientInterface**>(self + g_rci_offset);
-    if (rci && rci->vtbl && !o_samp_rci_rpc.applied()) {
-      auto rpc_addr = reinterpret_cast<std::uintptr_t>(rci->vtbl->RPC);
-      if (rpc_addr >= g_samp_start && rpc_addr < g_samp_end && mark_address_hooked(rpc_addr)) {
-        o_samp_rci_rpc = { rpc_addr, h_samp_rci_rpc };
-        if (hook_succeeded(o_samp_rci_rpc.apply())) {
-          dg_standalone::core::set_samp_tracker_active(true);
-          g_samp_hooked.store(true, std::memory_order_release);
-          dg_standalone::core::log_info("Hooked RakClientInterface::RPC at 0x%zx", static_cast<std::size_t>(rpc_addr));
-        } else {
-          unmark_address_hooked(rpc_addr);
-        }
-      }
-    }
-  }
-  return res;
 }
 
 bool try_hook_samp()
@@ -1814,8 +1670,7 @@ bool try_hook_samp()
     dlclose(aml_h);
   }
 
-  std::string samp_name = "libsamp.so", rx_pat, ng_pat;
-  std::uintptr_t rci_off = 0;
+  std::string samp_name = "libsamp.so", rx_pat;
   if (auto cp = dg_standalone::core::get_compat_profile_path(); !cp.empty()) {
     if (std::ifstream ifs(cp); ifs) {
       rapidjson::IStreamWrapper wrap(ifs);
@@ -1823,8 +1678,6 @@ bool try_hook_samp()
       if (!doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(wrap).HasParseError() && doc.IsObject()) {
         if (doc.HasMember("samp_name") && doc["samp_name"].IsString()) samp_name = doc["samp_name"].GetString();
         if (doc.HasMember("receiveignorerpc_pattern") && doc["receiveignorerpc_pattern"].IsString()) rx_pat = doc["receiveignorerpc_pattern"].GetString();
-        if (doc.HasMember("cnetgame_ctor_pattern") && doc["cnetgame_ctor_pattern"].IsString()) ng_pat = doc["cnetgame_ctor_pattern"].GetString();
-        if (doc.HasMember("rakclientinterface_netgame_offset") && doc["rakclientinterface_netgame_offset"].IsNumber()) rci_off = static_cast<std::uintptr_t>(doc["rakclientinterface_netgame_offset"].GetDouble());
       }
     }
   }
@@ -1836,8 +1689,6 @@ bool try_hook_samp()
     if (l.find(samp_name) != std::string::npos || l.find("libsamp") != std::string::npos
         || l.find("libsampmobile") != std::string::npos || l.find("libarizona") != std::string::npos) {
       samp_path = e.first;
-      g_samp_start = e.second.start;
-      g_samp_end = e.second.end;
       break;
     }
   }
@@ -1875,20 +1726,6 @@ bool try_hook_samp()
       }
     }
     dlclose(hs);
-  }
-
-  if (!ng_pat.empty() && rci_off != 0) {
-    auto sn = monethook::scanner::pattern_scan(samp_path, ng_pat);
-    if (sn.first == monethook::scanner::result::success && sn.second != 0) {
-#ifdef __thumb__
-      sn.second |= 1;
-#endif
-      if (mark_address_hooked(sn.second)) {
-        g_rci_offset = rci_off;
-        o_samp_netgame_ctor = { sn.second, h_samp_netgame_ctor };
-        if (!hook_succeeded(o_samp_netgame_ctor.apply())) unmark_address_hooked(sn.second);
-      }
-    }
   }
   return g_samp_hooked.load(std::memory_order_acquire);
 }

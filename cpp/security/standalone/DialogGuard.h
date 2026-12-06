@@ -93,7 +93,7 @@ void set_samp_tracker_active(bool active);
 
 void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text);
 void on_server_hide_dialog();
-void on_client_dialog_response(std::uint16_t dialog_id);
+bool should_protect_dialog_response(std::uint16_t dialog_id);
 bool should_protect_active_dialog();
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);

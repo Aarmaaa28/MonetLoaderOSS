@@ -45,6 +45,7 @@ add_library(DialogGuard SHARED
 
 target_compile_options(DialogGuard PRIVATE
     -Wall
+    -Wextra
     -Wshadow
     -Wno-format-security
     "$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>"
