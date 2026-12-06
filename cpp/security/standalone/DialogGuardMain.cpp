@@ -4,78 +4,95 @@
 #include "aml_stuff.h"
 
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <jni.h>
+#include <mutex>
 #include <string>
-#include <thread>
 
 #define DG_EXPORT __attribute__((visibility("default")))
 
 namespace {
 
-std::atomic<bool> g_started { false };
+std::mutex g_lifecycle_mutex;
+bool g_started = false;
 aml::ModInfo g_mod_info("com.aarmaaa28.dialogguard", "DialogGuard", 1, 0, 0, "Aarmaaa28");
-aml::IAML* g_aml = nullptr;
+std::atomic<aml::IAML*> g_aml { nullptr };
 
 void toast_via_aml(bool long_duration, const char* msg)
 {
-  if (g_aml && msg) g_aml->ShowToast(long_duration, "%s", msg);
+  if (msg) {
+    if (aml::IAML* aml_interface = g_aml.load(std::memory_order_acquire)) {
+      aml_interface->ShowToast(long_duration, "%s", msg);
+    }
+  }
 }
 
 void start_once()
 {
-  if (g_started.exchange(true, std::memory_order_acq_rel)) return;
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  if (g_started) return;
 
-  using GetInterfaceFn = void* (*)(const char*);
-  auto get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(RTLD_DEFAULT, "GetInterface"));
   void* aml_handle = nullptr;
-  if (!get_iface && (aml_handle = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) != nullptr) {
-    get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(aml_handle, "GetInterface"));
-  }
-  if (get_iface) {
-    g_aml = reinterpret_cast<aml::IAML*>(get_iface("AMLInterface"));
-    if (g_aml) {
-      const char* dp = g_aml->GetAndroidDataPath();
-      const char* dr = g_aml->GetAndroidDataRootPath();
-      const char* cp = g_aml->GetConfigPath();
-      dg_standalone::core::set_aml_paths(dp ? dp : "", dr ? dr : "", cp ? cp : "");
-      dg_standalone::core::set_alert_callback(toast_via_aml);
+  try {
+    using GetInterfaceFn = void* (*)(const char*);
+    auto get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(RTLD_DEFAULT, "GetInterface"));
+    if (!get_iface && (aml_handle = dlopen("libAML.so", RTLD_LAZY | RTLD_NOLOAD)) != nullptr) {
+      get_iface = reinterpret_cast<GetInterfaceFn>(dlsym(aml_handle, "GetInterface"));
     }
-  }
-  if (aml_handle) dlclose(aml_handle);
+    if (get_iface) {
+      aml::IAML* aml_interface = reinterpret_cast<aml::IAML*>(get_iface("AMLInterface"));
+      g_aml.store(aml_interface, std::memory_order_release);
+      if (aml_interface) {
+        const char* data_path = aml_interface->GetAndroidDataPath();
+        const char* data_root_path = aml_interface->GetAndroidDataRootPath();
+        const char* config_path = aml_interface->GetConfigPath();
+        dg_standalone::core::set_aml_paths(
+            data_path ? data_path : "", data_root_path ? data_root_path : "", config_path ? config_path : "");
+        dg_standalone::core::set_toast_callback(toast_via_aml);
+      }
+    }
+    if (aml_handle) {
+      dlclose(aml_handle);
+      aml_handle = nullptr;
+    }
 
-  dg_standalone::hooks::start_watcher();
+    dg_standalone::hooks::start_watcher();
+    g_started = true;
+  } catch (const std::exception& error) {
+    if (aml_handle) dlclose(aml_handle);
+    dg_standalone::core::set_toast_callback(nullptr);
+    g_aml.store(nullptr, std::memory_order_release);
+    dg_standalone::core::log_error("DialogGuard could not start: %s", error.what());
+  } catch (...) {
+    if (aml_handle) dlclose(aml_handle);
+    dg_standalone::core::set_toast_callback(nullptr);
+    g_aml.store(nullptr, std::memory_order_release);
+    dg_standalone::core::log_error("DialogGuard could not start because of an unexpected error.");
+  }
 }
 
-__attribute__((constructor)) void dg_on_so_load()
+void stop_once()
 {
-  std::thread([]() {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    start_once();
-  }).detach();
+  std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+  dg_standalone::hooks::stop_watcher();
+  dg_standalone::core::set_toast_callback(nullptr);
+  g_aml.store(nullptr, std::memory_order_release);
+  g_started = false;
 }
 
 int api_is_enabled() { return dg_standalone::core::is_enabled() ? 1 : 0; }
 int api_get_mode() { return static_cast<int>(dg_standalone::core::get_mode()); }
 int api_get_action() { return static_cast<int>(dg_standalone::core::get_action()); }
-int api_protect_client_dialog_api() { return dg_standalone::core::protect_client_dialog_api() ? 1 : 0; }
+int api_protect_clientside_api() { return dg_standalone::core::protect_clientside_api() ? 1 : 0; }
 uint64_t api_get_blocked_count() { return dg_standalone::core::blocked_count(); }
 uint64_t api_get_redacted_count() { return dg_standalone::core::redacted_count(); }
 uint64_t api_get_scanned_scripts_count() { return dg_standalone::core::scanned_scripts_count(); }
 uint64_t api_get_flagged_scripts_count() { return dg_standalone::core::flagged_scripts_count(); }
 void api_reload_config() { dg_standalone::core::reload_config(); }
 int api_is_active_dialog_protected() { return dg_standalone::core::should_protect_active_dialog() ? 1 : 0; }
-uint64_t api_get_captured_webhooks_count() { return 0; }
-
-int api_get_last_captured_webhook(char* url_out, size_t url_cap)
-{
-  if (url_out && url_cap > 0) url_out[0] = '\0';
-  return 0;
-}
-
-uint64_t api_get_detected_urls_count() { return dg_standalone::core::script_url_count(); }
+uint64_t api_get_detected_urls_count() { return dg_standalone::core::detected_urls_count(); }
 
 int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, size_t reason_cap)
 {
@@ -89,7 +106,7 @@ int api_inspect_lua_buffer(const char* source, size_t len, char* reason_out, siz
 
 int api_get_last_detected_url(char* url_out, size_t url_cap)
 {
-  std::string url = dg_standalone::core::last_script_url();
+  std::string url = dg_standalone::core::last_detected_url();
   if (url.empty()) {
     if (url_out && url_cap > 0) url_out[0] = '\0';
     return 0;
@@ -107,7 +124,7 @@ const DialogGuardAPI g_api {
   api_is_enabled,
   api_get_mode,
   api_get_action,
-  api_protect_client_dialog_api,
+  api_protect_clientside_api,
   api_get_blocked_count,
   api_get_redacted_count,
   api_get_scanned_scripts_count,
@@ -115,8 +132,6 @@ const DialogGuardAPI g_api {
   api_reload_config,
   api_inspect_lua_buffer,
   api_is_active_dialog_protected,
-  api_get_captured_webhooks_count,
-  api_get_last_captured_webhook,
   api_get_detected_urls_count,
   api_get_last_detected_url
 };
@@ -129,7 +144,7 @@ DG_EXPORT aml::ModInfo* __GetModInfo() { return &g_mod_info; }
 DG_EXPORT void OnModPreLoad() { start_once(); }
 DG_EXPORT void OnModLoad() { start_once(); }
 DG_EXPORT void OnAllModsLoaded() { start_once(); }
-DG_EXPORT void OnModUnload() { dg_standalone::hooks::stop_watcher(); }
+DG_EXPORT void OnModUnload() { stop_once(); }
 DG_EXPORT jint JNI_OnLoad(JavaVM*, void*) { start_once(); return JNI_VERSION_1_6; }
 DG_EXPORT const DialogGuardAPI* DialogGuard_GetAPI(void) { return &g_api; }
 

@@ -1,4 +1,4 @@
-// monethook implementation
+// ----- monethook Implementation -----
 
 #include "monethook.h"
 #ifdef __arm__

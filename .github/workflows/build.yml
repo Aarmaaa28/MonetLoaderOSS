@@ -50,7 +50,7 @@ jobs:
             NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
           fi
           if [ -z "$NDK_PATH" ] || [ ! -f "$NDK_PATH/build/cmake/android.toolchain.cmake" ]; then
-            echo "Android NDK toolchain not found." >&2
+            echo "Android NDK toolchain not found!" >&2
             exit 1
           fi
           echo "ANDROID_NDK=$NDK_PATH" >> "$GITHUB_ENV"
@@ -85,7 +85,7 @@ jobs:
           echo "=== libDialogGuard.so NEEDED ==="
           "$READELF" -d "$DG_SO" | grep NEEDED
           if "$READELF" -d "$DG_SO" | grep -E "NEEDED.*(luajit|monetloader|c\+\+_shared|ssl|crypto|bass)"; then
-            echo "Unexpected DT_NEEDED entry in libDialogGuard.so." >&2
+            echo "Unexpected DT_NEEDED in libDialogGuard.so!" >&2
             exit 1
           fi
 

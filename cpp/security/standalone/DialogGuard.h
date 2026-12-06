@@ -40,12 +40,15 @@ struct guard_config {
   bool enabled { true };
   protection_mode mode { protection_mode::all_server };
   guard_action action { guard_action::block };
-  bool protect_client_dialog_api { true };
-  bool show_alerts { true };
-  bool log_blocked_actions { true };
-  bool scan_scripts_at_startup { true };
-  bool continue_monitoring { false };
-  bool auto_unload_flagged_scripts { true };
+  bool protect_clientside_api { true };
+  bool notify_toast { true };
+  bool log_blocked_events { true };
+  bool scan_suspicious_scripts { true };
+  bool automatically_unload_detected_scripts { true };
+  bool block_detected_urls { true };
+  bool hook_samp_runtime { true };
+  bool hook_native_net { true };
+  bool fail_closed_when_samp_unhooked { true };
   std::vector<std::string> trusted_scripts;
   std::vector<std::string> sensitive_keywords;
   std::unordered_set<std::int32_t> protected_dialog_ids;
@@ -54,7 +57,7 @@ struct guard_config {
 namespace core {
 
 void set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path);
-void set_alert_callback(void (*fn)(bool long_duration, const char* msg));
+void set_toast_callback(void (*fn)(bool long_duration, const char* msg));
 void set_samp_chat_message_callback(void (*fn)(std::string_view text, std::uint32_t color));
 void samp_add_chat_message(std::string_view text, std::uint32_t color = 0xFFFFFF);
 void report_suspicious_script(std::string_view context);
@@ -62,45 +65,31 @@ void report_suspicious_script(std::string_view context);
 void init();
 void reload_config();
 void set_enabled(bool enabled);
-void set_client_dialog_api_protection(bool enabled);
-void set_show_alerts(bool enabled);
-void set_log_blocked_actions(bool enabled);
-void set_scan_scripts_at_startup(bool enabled);
-void set_continue_monitoring(bool enabled);
-void set_auto_unload_flagged_scripts(bool enabled);
+void set_automatically_unload_detected_scripts(bool enabled);
+void set_block_detected_urls(bool enabled);
 void set_mode(protection_mode mode);
 void set_action(guard_action action);
 
 void log_info(const char* fmt, ...);
 void log_warn(const char* fmt, ...);
 void log_error(const char* fmt, ...);
-void show_alert(bool long_duration, const char* msg);
+void show_toast(bool long_duration, const char* msg);
 
 std::filesystem::path get_compat_profile_path();
 
 bool is_enabled();
-bool is_paused_after_startup_scan();
 protection_mode get_mode();
 guard_action get_action();
-bool protect_client_dialog_api();
-bool show_alerts();
-bool log_blocked_actions();
-bool scan_scripts_at_startup();
-bool continue_monitoring();
-bool auto_unload_flagged_scripts();
+bool protect_clientside_api();
+bool scan_suspicious_scripts();
+bool automatically_unload_detected_scripts();
+bool block_detected_urls();
+bool fail_closed_when_samp_unhooked();
+bool hook_samp_runtime();
+bool hook_native_net();
 
-std::string trusted_scripts_text();
-void set_trusted_scripts_text(std::string_view text);
-std::string sensitive_keywords_text();
-void set_sensitive_keywords_text(std::string_view text);
-std::string protected_dialog_ids_text();
-void set_protected_dialog_ids_text(std::string_view text);
-
-void queue_script_unload(std::string_view script_path);
-std::string take_script_unload();
-void finish_script_unload();
-bool has_pending_script_unloads();
-void pause_after_startup_scan();
+void request_script_unload(std::string_view script_path);
+std::string take_script_unload_request();
 
 void set_samp_tracker_active(bool active);
 
@@ -108,7 +97,6 @@ void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::stri
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
 bool should_protect_active_dialog();
-bool get_active_dialog_response_action(guard_action& action);
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);
 std::string compute_sha256_file(const std::filesystem::path& path);
@@ -116,19 +104,22 @@ bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
 bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 std::vector<detected_url> extract_urls(std::string_view text, std::string_view layer);
+bool is_http_request_line_candidate(std::string_view data) noexcept;
+std::vector<detected_url> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
+bool should_block_url(const detected_url& url);
 
 inspection_result inspect_buffer(const char* data, std::size_t len, std::string_view label);
 inspection_result inspect_file(const std::filesystem::path& path);
-bool scan_disk_scripts();
+void scan_disk_scripts();
 
 void record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only);
-void record_script_url(const detected_url& url, std::string_view context);
+void record_detected_url(const detected_url& url, std::string_view context, bool blocked);
 std::uint64_t blocked_count();
 std::uint64_t redacted_count();
 std::uint64_t scanned_scripts_count();
 std::uint64_t flagged_scripts_count();
-std::uint64_t script_url_count();
-std::string last_script_url();
+std::uint64_t detected_urls_count();
+std::string last_detected_url();
 
 } // namespace core
 

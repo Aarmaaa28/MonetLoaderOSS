@@ -59,7 +59,7 @@ public:
 	int (*GetMTUSize)(RakClientInterface* thiz);
 	void (*AllowConnectionResponseIPMigration)(RakClientInterface* thiz, bool allow);
 	void (*AdvertiseSystem)(RakClientInterface* thiz, const char *host, unsigned short remotePort, const char *data, int dataLength);
-	void* (*GetStatistics)(RakClientInterface* thiz);
+	void * (*GetStatistics)(RakClientInterface* thiz);
 	void (*ApplyNetworkSimulator)(RakClientInterface* thiz, double maxSendBPS, unsigned short minExtraPing, unsigned short extraPingVariance);
 	bool (*IsNetworkSimulatorActive)(RakClientInterface* thiz);
 	RakNet::PlayerIndex (*GetPlayerIndex)(RakClientInterface* thiz);

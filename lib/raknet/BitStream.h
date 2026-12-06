@@ -667,8 +667,12 @@ namespace RakNet
 	/// \param[in] currentValue The current value to write
 	/// \param[in] lastValue The last value to compare against
 	template <>
-		inline void BitStream::WriteDelta(bool currentValue, bool)
+		inline void BitStream::WriteDelta(bool currentValue, bool lastValue)
 	{
+		(void)lastValue;
+#ifdef _MSC_VER
+#pragma warning(disable:4100)   // warning C4100: 'lastValue' : unreferenced formal parameter
+#endif
 		Write(currentValue);
 	}
 
@@ -771,8 +775,12 @@ namespace RakNet
 	/// \param[in] currentValue The current value to write
 	/// \param[in] lastValue The last value to compare against
 	template <>
-		inline void BitStream::WriteCompressedDelta(bool currentValue, bool)
+		inline void BitStream::WriteCompressedDelta(bool currentValue, bool lastValue)
 	{
+		(void)lastValue;
+#ifdef _MSC_VER
+#pragma warning(disable:4100)   // warning C4100: 'lastValue' : unreferenced formal parameter
+#endif
 		Write(currentValue);
 	}
 

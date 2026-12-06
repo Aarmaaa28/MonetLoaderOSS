@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21.0)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
-# Project setup
+# ------ Project ------
 project(DialogGuard VERSION 1.0.0)
 
 # Preserve size flags on dependencies; scope stricter project warnings to DialogGuard.
@@ -13,31 +13,30 @@ add_compile_options(
     -g0
 )
 
-# Use static LibreSSL for SHA-256 script checks.
+# LibreSSL (static crypto for SHA-256 whitelist/scanning)
 set(LIBRESSL_APPS OFF)
 set(LIBRESSL_TESTS OFF)
 add_subdirectory(lib/libressl)
 
-# Compile only the inline-hook backend used by this Android ABI.
+# Select the inline-hook backend that matches the target ABI.
+set(DIALOG_GUARD_HOOK_BACKEND_SOURCES)
 if(ANDROID_ABI STREQUAL "armeabi-v7a")
-    set(DIALOGGUARD_HOOK_BACKEND_SOURCES
+    list(APPEND DIALOG_GUARD_HOOK_BACKEND_SOURCES
         cpp/hook/backend32/inlineHook.c
-        cpp/hook/backend32/relocate.c
-    )
+        cpp/hook/backend32/relocate.c)
 elseif(ANDROID_ABI STREQUAL "arm64-v8a")
-    set(DIALOGGUARD_HOOK_BACKEND_SOURCES
-        cpp/hook/backend64/And64InlineHook.cpp
-    )
+    list(APPEND DIALOG_GUARD_HOOK_BACKEND_SOURCES
+        cpp/hook/backend64/And64InlineHook.cpp)
 else()
-    message(FATAL_ERROR "DialogGuard supports only armeabi-v7a and arm64-v8a (got '${ANDROID_ABI}').")
+    message(FATAL_ERROR "DialogGuard supports armeabi-v7a and arm64-v8a, not '${ANDROID_ABI}'.")
 endif()
 
-# Build the standalone DialogGuard shared library.
+# ------ Standalone Universal DialogGuard (libDialogGuard.so) ------
 add_library(DialogGuard SHARED
     cpp/security/standalone/DialogGuardCore.cpp
     cpp/security/standalone/DialogGuardHooks.cpp
     cpp/security/standalone/DialogGuardMain.cpp
-    ${DIALOGGUARD_HOOK_BACKEND_SOURCES}
+    ${DIALOG_GUARD_HOOK_BACKEND_SOURCES}
     cpp/hook/monethook.cpp
     lib/raknet/BitStream.cpp
     lib/raknet/DS_HuffmanEncodingTree.cpp

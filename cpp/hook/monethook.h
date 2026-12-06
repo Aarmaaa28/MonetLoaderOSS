@@ -20,7 +20,7 @@ namespace detail {
   hook_result unhook(void* symbol);
 }
 
-// --- Loaded libraries ---
+// ------ Libraries ------
 
 namespace library_map {
   struct segment {
@@ -45,7 +45,7 @@ namespace library_map {
   void snapshot();
 }
 
-// --- Pattern scanning ---
+// ------ Scanning ------
 
 namespace scanner {
   enum class result {
@@ -75,7 +75,7 @@ namespace scanner {
   }
 }
 
-// --- Hook management ---
+// ------ Hooking ------
 
 template <typename... T>
 class hook;
@@ -132,7 +132,7 @@ class hook<R(Args...)> {
     return *this;
   }
 
-  // Hooks can be moved but not copied.
+  // Copying not allowed.
 
   hook(const hook&) = delete;
   hook& operator=(const hook&) = delete;
