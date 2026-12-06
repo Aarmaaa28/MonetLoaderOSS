@@ -80,7 +80,7 @@ bool mark_address_and_apply(std::uintptr_t addr, Hook& hook)
   return false;
 }
 
-// Load LuaJIT symbols at runtime to avoid a direct dependency.
+// ------ Dynamic LuaJIT C API (zero DT_NEEDED) ------
 struct {
   int (*loadx)(lua_State*, lua_Reader, void*, const char*, const char*) = nullptr;
   int (*load)(lua_State*, lua_Reader, void*, const char*) = nullptr;
@@ -135,17 +135,6 @@ class lua_stack_restore {
   int top_;
 };
 
-const void* lua_global_environment_identity(lua_State* state)
-{
-  if (!state || !g_lua.gettop || !g_lua.settop || !g_lua.pushvalue || !g_lua.topointer) return state;
-
-  const int saved_top = g_lua.gettop(state);
-  lua_stack_restore restore_stack(state, saved_top);
-  g_lua.pushvalue(state, LUA_GLOBALSINDEX);
-  const void* identity = g_lua.topointer(state, -1);
-  return identity ? identity : state;
-}
-
 class atomic_flag_release {
  public:
   explicit atomic_flag_release(std::atomic_flag& flag) noexcept : flag_(flag) {}
@@ -160,17 +149,16 @@ class atomic_flag_release {
 
 std::mutex g_states_mutex;
 std::unordered_map<lua_State*, std::string> g_state_labels;
-std::unordered_set<const void*> g_lua_api_environments;
-std::unordered_set<const void*> g_guarded_environments;
-std::atomic<bool> g_wrapper_install_logged { false };
+std::unordered_set<lua_State*> g_lua_api_states;
+std::unordered_set<lua_State*> g_guarded_states;
 std::atomic<lua_State*> g_last_guarded_state { nullptr };
 thread_local int g_load_depth = 0;
 thread_local bool g_in_lua_guard = false;
 
 class lua_guard_install_scope {
  public:
-  lua_guard_install_scope(lua_State* state, const void* environment) noexcept
-      : state_(state), environment_(environment), previous_guard_state_(g_in_lua_guard)
+  explicit lua_guard_install_scope(lua_State* state) noexcept
+      : state_(state), previous_guard_state_(g_in_lua_guard)
   {
     g_in_lua_guard = true;
   }
@@ -182,7 +170,7 @@ class lua_guard_install_scope {
 
     {
       std::lock_guard<std::mutex> lock(g_states_mutex);
-      g_guarded_environments.erase(environment_);
+      g_guarded_states.erase(state_);
     }
     lua_State* expected = state_;
     g_last_guarded_state.compare_exchange_strong(expected, nullptr, std::memory_order_relaxed);
@@ -195,7 +183,6 @@ class lua_guard_install_scope {
 
  private:
   lua_State* state_;
-  const void* environment_;
   bool previous_guard_state_;
   bool committed_ { false };
 };
@@ -373,7 +360,7 @@ void flush_samp_chat_messages(lua_State* L)
   }
 }
 
-// Wrappers for Lua dialog and networking APIs.
+// ------ Lua Runtime Wrappers (Dialog + HTTP + Socket) ------
 
 int lua_dg_samp_has_dialog_respond(lua_State* L)
 {
@@ -1054,7 +1041,6 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 {
   if (!L || !has_lua_wrap_api() || g_in_lua_guard) return;
   lua_stack_restore restore_stack(L, g_lua.gettop(L));
-  const void* environment = lua_global_environment_identity(L);
   bool install_api = false;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
@@ -1064,30 +1050,27 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
         && !label.empty() && label.find('/') != std::string_view::npos) {
       it->second.assign(label);
     }
-    install_api = g_lua_api_environments.insert(environment).second;
+    install_api = g_lua_api_states.insert(L).second;
   }
   if (install_api) {
     try {
       if (!install_lua_api(L)) {
         std::lock_guard<std::mutex> lock(g_states_mutex);
-        g_lua_api_environments.erase(environment);
+        g_lua_api_states.erase(L);
       }
     } catch (...) {
       std::lock_guard<std::mutex> lock(g_states_mutex);
-      g_lua_api_environments.erase(environment);
+      g_lua_api_states.erase(L);
       throw;
     }
   }
   if (!dg_standalone::core::is_enabled()) return;
-
-  bool install_guards = false;
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
-    install_guards = g_guarded_environments.insert(environment).second;
+    if (!g_guarded_states.insert(L).second) return;
   }
   g_last_guarded_state.store(L, std::memory_order_release);
-  if (!install_guards) return;
-  lua_guard_install_scope install_scope(L, environment);
+  lua_guard_install_scope install_scope(L);
 
   if (g_lua.checkstack && !g_lua.checkstack(L, 8)) return;
   int saved_top = g_lua.gettop(L);
@@ -1147,12 +1130,11 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   install_scope.commit();
-  if (!g_wrapper_install_logged.exchange(true, std::memory_order_relaxed)) {
-    dg_standalone::core::log_info("Installed DialogGuard Lua wrappers.");
-  }
+  dg_standalone::core::log_info("Installed DialogGuard wrappers on lua_State=%p (%.*s)",
+      static_cast<void*>(L), static_cast<int>(label.size()), label.data());
 }
 
-// LuaJIT hook entry points.
+// ------ LuaJIT Hook Trampolines ------
 
 struct load_depth_guard {
   load_depth_guard() { ++g_load_depth; }
@@ -1382,13 +1364,12 @@ void h_lua_call(lua_State* L, int nargs, int nresults)
 monethook::hook<void(lua_State*)> o_lua_close;
 void h_lua_close(lua_State* L)
 {
-  const void* environment = lua_global_environment_identity(L);
   if (g_last_guarded_state.load(std::memory_order_relaxed) == L) g_last_guarded_state.store(nullptr, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(g_states_mutex);
     g_state_labels.erase(L);
-    g_lua_api_environments.erase(environment);
-    g_guarded_environments.erase(environment);
+    g_lua_api_states.erase(L);
+    g_guarded_states.erase(L);
   }
   o_lua_close(L);
 }
@@ -1540,7 +1521,7 @@ bool try_hook_luajit()
   return false;
 }
 
-// Native TLS and socket interception.
+// ------ Native TLS & Socket Interception ------
 
 template <std::size_t Slot>
 struct ssl_slots {
@@ -1693,7 +1674,7 @@ void try_hook_native_net()
   }
 }
 
-// Track SA-MP dialog traffic in RakNet packets.
+// ------ SA-MP / RakNet Universal Dialog Tracker ------
 
 void parse_show_dialog_bitstream(RakNet::BitStream* bs)
 {

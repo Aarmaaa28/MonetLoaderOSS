@@ -20,7 +20,7 @@ namespace detail {
   hook_result unhook(void* symbol);
 }
 
-// Loaded library metadata.
+// ------ Libraries ------
 
 namespace library_map {
   struct segment {
@@ -45,7 +45,7 @@ namespace library_map {
   void snapshot();
 }
 
-// Memory pattern scanning.
+// ------ Scanning ------
 
 namespace scanner {
   enum class result {
@@ -75,7 +75,7 @@ namespace scanner {
   }
 }
 
-// Hook handles and lifecycle.
+// ------ Hooking ------
 
 template <typename... T>
 class hook;
