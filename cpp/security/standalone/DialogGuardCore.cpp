@@ -816,21 +816,33 @@ void dg_standalone::core::set_action(guard_action action)
   update_config_and_save([&](guard_config& cfg) { cfg.action = action; });
 }
 
-void dg_standalone::core::request_script_unload(std::string_view script_path)
+bool dg_standalone::core::request_script_unload(std::string_view script_path)
 {
-  if (script_path.empty()) return;
+  if (script_path.empty()) return false;
   std::string path(script_path);
   while (!path.empty() && (path.front() == '@' || path.front() == '=')) path.erase(path.begin());
   std::replace(path.begin(), path.end(), '\\', '/');
   path = std::filesystem::path(path).lexically_normal().generic_string();
   const std::string extension = to_lower(std::filesystem::path(path).extension().string());
-  if (path.find('/') == std::string::npos || is_lib_path(path) || (extension != ".lua" && extension != ".luac")) return;
+  if (path.find('/') == std::string::npos || is_lib_path(path) || (extension != ".lua" && extension != ".luac")) return false;
 
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (!g_config.enabled || g_config.mode == protection_mode::off
-      || !g_config.automatically_unload_detected_scripts) return;
-  if (g_queued_unloads.size() >= 128 || !g_queued_unloads.insert(path).second) return;
+      || !g_config.automatically_unload_detected_scripts) return false;
+  if (g_queued_unloads.size() >= 128 || !g_queued_unloads.insert(path).second) return false;
   g_pending_unloads.push_back(std::move(path));
+  return true;
+}
+
+void dg_standalone::core::record_rpc_reader(std::string_view context)
+{
+  // A script that attaches to onSendRpc/onReceiveRpc/onSendPacket/onReceivePacket
+  // can see and rewrite the whole network stream: neutralize its handler and
+  // queue the script for unloading (once per script).
+  if (!request_script_unload(context)) return;
+  const std::string name = script_name_from_context(context);
+  log_warn("Script '%s' attached to the raw RPC/packet stream; unloading it.", name.c_str());
+  samp_add_chat_message("Unloading " + name + " for reading RPC traffic.", kSampChatWarningColor);
 }
 
 std::string dg_standalone::core::take_script_unload_request()

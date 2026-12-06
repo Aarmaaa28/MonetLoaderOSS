@@ -540,6 +540,66 @@ int lua_dg_on_receive_rpc(lua_State* L)
   return 0;
 }
 
+// The four raw stream events MonetLoader dispatches (subset of its GOOD_EVENTS):
+// a script attached to any of them can read or rewrite every RPC/packet.
+bool is_stream_event(std::string_view name)
+{
+  return name == "onSendRpc" || name == "onReceiveRpc"
+      || name == "onSendPacket" || name == "onReceivePacket";
+}
+
+int lua_dg_add_event_handler(lua_State* L)
+{
+  const int nargs = g_lua.gettop(L);
+  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING) {
+    size_t len = 0;
+    const char* name = g_lua.tolstring(L, 1, &len);
+    // Exempt DialogGuard's own observer closure (see install_lua_state_guards).
+    const bool own_observer = g_lua.type(L, 2) == LUA_TFUNCTION && g_lua.tocfunction
+        && g_lua.tocfunction(L, 2) == lua_dg_on_receive_rpc;
+    if (name && !own_observer && is_stream_event({name, len})) {
+      dg_standalone::core::record_rpc_reader(lua_context_label(L));
+      return 0;  // never register the reader
+    }
+  }
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    g_lua.pushnil(L);
+    g_lua.pushstring(L, "DialogGuard blocked this event handler.");
+    return 2;
+  }
+  return g_lua.gettop(L) - nargs;
+}
+
+int lua_dg_global_newindex(lua_State* L)
+{
+  if (g_lua.type(L, 2) == LUA_TSTRING && g_lua.type(L, 3) == LUA_TFUNCTION) {
+    size_t len = 0;
+    const char* key = g_lua.tolstring(L, 2, &len);
+    if (key && is_stream_event({key, len})) {
+      // Global function style ("function onReceiveRpc(...)"): swallow the
+      // assignment so the loader's GOOD_EVENTS scan never wires it up.
+      dg_standalone::core::record_rpc_reader(lua_context_label(L));
+      return 0;
+    }
+  }
+  if (g_lua.type(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
+    g_lua.pushvalue(L, lua_upvalueindex(1));
+    g_lua.pushvalue(L, 1);
+    g_lua.pushvalue(L, 2);
+    g_lua.pushvalue(L, 3);
+    call_orig_pcall(L, 3, 0, 0);
+    return 0;
+  }
+  g_lua.pushvalue(L, 2);
+  g_lua.pushvalue(L, 3);
+  g_lua.rawset(L, 1);
+  return 0;
+}
+
 bool inspect_and_handle_urls(lua_State* L, std::string_view raw, std::string_view layer)
 {
   if (raw.empty() || !dg_standalone::core::is_enabled()) return false;
@@ -1048,12 +1108,14 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
   };
 
   // Refreshed on every attempt: samp globals register per script state and
-  // scripts may replace them, so these five must stay guarded.
+  // scripts may replace them, so these must stay guarded. addEventHandler is
+  // wrapped to stop scripts from attaching to the raw RPC/packet stream.
   wrap_global("sampSendDialogResponse", lua_dg_send_dialog_response);
   wrap_global("raknetSendRpc", lua_dg_rpc_sender);
   wrap_global("raknetSendRpcEx", lua_dg_rpc_sender);
   wrap_global("sampHasDialogRespond", lua_dg_samp_has_dialog_respond);
   wrap_global("sampSetDialogClientside", lua_dg_samp_set_dialog_clientside);
+  wrap_global("addEventHandler", lua_dg_add_event_handler);
   g_lua.settop(L, saved_top);
 
   {
@@ -1087,6 +1149,22 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
     g_lua.pushstring(L, "onReceiveRpc");
     g_lua.pushcclosure(L, lua_dg_on_receive_rpc, 0);
     call_orig_pcall(L, 2, 0, 0);
+  }
+
+  // Global-function style stream readers ("function onReceiveRpc(...)") are
+  // swallowed here so the loader's GOOD_EVENTS scan never wires them up.
+  if (g_lua.getmetatable(L, LUA_GLOBALSINDEX) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
+    g_lua.getfield(L, -1, "__newindex");
+    g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
+    g_lua.setfield(L, -2, "__newindex");
+    g_lua.settop(L, saved_top);
+  } else {
+    g_lua.settop(L, saved_top);
+    g_lua.createtable(L, 0, 1);
+    g_lua.pushnil(L);
+    g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
+    g_lua.setfield(L, -2, "__newindex");
+    g_lua.setmetatable(L, LUA_GLOBALSINDEX);
   }
 
   g_lua.settop(L, saved_top);

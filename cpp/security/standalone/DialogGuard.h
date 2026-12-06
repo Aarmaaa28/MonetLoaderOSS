@@ -86,7 +86,8 @@ bool fail_closed_when_samp_unhooked();
 bool hook_samp_runtime();
 bool hook_native_net();
 
-void request_script_unload(std::string_view script_path);
+bool request_script_unload(std::string_view script_path);
+void record_rpc_reader(std::string_view context);
 std::string take_script_unload_request();
 
 void set_samp_tracker_active(bool active);
