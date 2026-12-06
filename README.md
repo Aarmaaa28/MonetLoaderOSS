@@ -1,34 +1,31 @@
 # DialogGuard 1.0.0 (`libDialogGuard.so`)
 
-DialogGuard is a standalone Android AML mod that protects SA-MP dialogs and monitors URLs used by MonetLoader scripts. It supports `armeabi-v7a` and `arm64-v8a`.
+DialogGuard is an Android AML mod for SA-MP. It protects server dialogs from untrusted MonetLoader Lua calls and checks HTTP and HTTPS URLs found in scripts or inspected network traffic. Builds are available for `armeabi-v7a` and `arm64-v8a`.
 
 ## Features
 
-- Protects server input dialogs from untrusted Lua calls, with configurable dialog modes and block/redact actions.
-- Detects `http://` and `https://` URLs found in scripts or inspected network requests, except URLs on `wearedevs.net` and `luaobfuscator.com` (including their subdomains). Detection is otherwise generic; there are no provider-specific URL rules.
-- By default, queues automatic unloading for a detected script. For Lua detections, DialogGuard uses MonetLoader's `script.this.path` to identify the owner, resolves the exact live entry through `script.list()`, then calls `loaded:unload()` (queued by script ID). It never unloads itself or a different script. Automatic unloading can be turned off in `/dgd` settings.
-- Optionally blocks outbound requests whose HTTP/HTTPS destination URL is detected.
-- Scans Lua scripts at startup and reports findings without moving or deleting script files.
-- Provides `/dgd`, a MonetLoader mimgui settings window for protection, automatic unload, URL blocking, and dialog handling.
-- Does not decode or deobfuscate scripts.
+- Choose which server dialogs to protect: password dialogs, sensitive input dialogs, or all server dialogs. Protected responses can be blocked or redacted.
+- Detect HTTP and HTTPS URLs in scripts and inspected network traffic. URLs on `wearedevs.net` and `luaobfuscator.com`, including their subdomains, are ignored.
+- Optionally block requests to detected URLs.
+- Automatically unload flagged scripts when enabled. The MonetLoader companion matches each normalized path to a loaded script, skips itself, and calls `unload()` on the match.
+- Scan Lua scripts at startup without moving or deleting files.
+- Open the settings window with `/dgd` when MonetLoader's optional `mimgui` package is installed. Without it, monitoring and automatic unload handling continue, but the settings UI is unavailable.
+- Inspect script text as-is; DialogGuard does not decode or deobfuscate it.
 
 ## Install
 
-1. Install `libDialogGuard.so` as an AML mod for the device ABI.
-2. Copy `monetloader/DialogGuard.lua` from the combined `DialogGuard-all` artifact into the top-level MonetLoader scripts directory. MonetLoader must have `mimgui` installed.
-3. Start the game and use `/dgd` in SA-MP to open settings.
-
-The Lua companion is included in the CI artifact because MonetLoader loads scripts only from its scripts directory. Native code queues detections, and the companion submits MonetLoader's ID-based unload request; the script manager processes it after the Lua context returns.
+1. Install `libDialogGuard.so` as an AML mod for your device's ABI.
+2. Copy `monetloader/DialogGuard.lua` from the `DialogGuard-all` artifact into MonetLoader's top-level scripts directory.
+3. Start the game. When `mimgui` is installed, enter `/dgd` in SA-MP to open the settings window.
 
 ## Files and settings
 
-- Configuration: `<storage>/<loader>/security/DialogGuard.json` (or `<aml_config>/DialogGuard.json`). An existing lowercase `dialog_guard.json` is migrated on startup.
-- Log: `<storage>/<loader>/logs/DialogGuard.log` (or `<aml_config>/DialogGuard.log`). An existing `DialogGuard.logs` is renamed on startup if the new file does not exist. Logs and chat alerts include the full detected URL, including path and query. Treat them as sensitive if URLs contain credentials or tokens. Alerts include the script basename when the runtime provides it; native request-layer detections may not identify a script.
-- `automatically_unload_detected_scripts` defaults to `true`.
-- `block_detected_urls` defaults to `true`.
+- Configuration is saved as `DialogGuard.json`, and logs are written to `DialogGuard.log`. DialogGuard uses MonetLoader or MoonLoader's `security` and `logs` folders when available, with AML configuration or app-storage fallbacks. Existing `dialog_guard.json` and `DialogGuard.logs` files are migrated when the new files are absent.
+- Logs and chat alerts can include URL paths and query parameters; long log entries may be truncated. Treat them as sensitive if URLs could contain credentials or tokens. Some network-layer alerts may not identify a script.
+- `automatically_unload_detected_scripts` and `block_detected_urls` both default to `true`.
 
-A URL in a script may be legitimate. Except for the two domains listed above, every HTTP or HTTPS URL is treated as a detection. Review the script or turn off automatic unload in `/dgd` if that behavior is too broad.
+A URL can be legitimate. Aside from the two excluded domains above, HTTP and HTTPS URLs can trigger an alert. Review the script or turn off automatic unloading in `/dgd` if that behavior is too broad.
 
 ## Build
 
-Build target `DialogGuard` with Android NDK r26d or newer, `ANDROID_PLATFORM=android-21`, and `ANDROID_STL=c++_static`. The `DialogGuard-all` CI artifact includes the native libraries, `DialogGuard.lua`, and the optional C ABI header at `include/DialogGuardAPI.h` (API version 3; independent of the product version). The previous `dialog_guard_api.h` include name remains available as a compatibility wrapper.
+Build the `DialogGuard` target with CMake 3.21 or newer and Android NDK r26d. The CI build targets `android-21` and uses the static C++ runtime. The `DialogGuard-all` artifact contains the native libraries for both ABIs, `DialogGuard.lua`, and the optional C ABI header `include/DialogGuardAPI.h` (API version 3). The lowercase `dialog_guard_api.h` name remains available as a compatibility wrapper.

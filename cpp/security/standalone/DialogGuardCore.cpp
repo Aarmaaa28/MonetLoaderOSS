@@ -13,11 +13,10 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <openssl/sha.h>
 #include <system_error>
@@ -34,17 +33,17 @@ namespace {
 constexpr std::uint8_t kDialogStyleInput = 1;
 constexpr std::uint8_t kDialogStylePassword = 3;
 constexpr std::size_t kMaxStaticScanBytes = 1024 * 1024;
+constexpr std::size_t kMaxHttpHeaderScanBytes = 16u * 1024u;
 
 std::mutex g_state_mutex;
+std::mutex g_config_io_mutex;
+std::mutex g_init_mutex;
 std::mutex g_log_mutex;
 
 dg_standalone::guard_config g_config {};
 struct {
   bool active { false };
-  bool server_originated { false };
-  bool clientside { false };
   std::int16_t active_dialog_id { -1 };
-  std::uint16_t response_dialog_id { 0 };
   std::uint8_t style { 0 };
   std::string caption {};
   std::string text {};
@@ -70,32 +69,140 @@ std::deque<std::string> g_pending_unloads;
 std::unordered_set<std::string> g_queued_unloads;
 bool g_initialized = false;
 
-std::string to_lower(std::string_view s)
+constexpr unsigned char lowercase_ascii(unsigned char value) noexcept
 {
-  std::string out;
-  out.reserve(s.size());
-  for (unsigned char c : s) {
-    out.push_back(static_cast<char>(std::tolower(c)));
-  }
-  return out;
+  return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A')) : value;
 }
 
-bool contains_any(std::string_view haystack, std::initializer_list<const char*> needles)
+bool ascii_case_insensitive_equal(std::string_view left, std::string_view right) noexcept
 {
-  for (const char* n : needles) {
-    if (haystack.find(n) != std::string_view::npos) {
-      return true;
+  if (left.size() != right.size()) return false;
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (lowercase_ascii(static_cast<unsigned char>(left[i]))
+        != lowercase_ascii(static_cast<unsigned char>(right[i]))) return false;
+  }
+  return true;
+}
+
+bool starts_with_ascii_case_insensitive(std::string_view text, std::string_view prefix) noexcept
+{
+  return text.size() >= prefix.size() && ascii_case_insensitive_equal(text.substr(0, prefix.size()), prefix);
+}
+
+bool matches_ascii_case_insensitive_at(std::string_view text, std::size_t pos, std::string_view pattern) noexcept
+{
+  if (pos > text.size() || pattern.size() > text.size() - pos) return false;
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (lowercase_ascii(static_cast<unsigned char>(text[pos + i]))
+        != lowercase_ascii(static_cast<unsigned char>(pattern[i]))) return false;
+  }
+  return true;
+}
+
+std::size_t find_url_scheme(std::string_view text, std::size_t start, std::size_t& scheme_length)
+{
+  static constexpr std::string_view https_scheme = "https://";
+  static constexpr std::string_view http_scheme = "http://";
+  for (std::size_t pos = start; pos < text.size(); ++pos) {
+    if (lowercase_ascii(static_cast<unsigned char>(text[pos])) != 'h') continue;
+    const std::string_view candidate = text.substr(pos);
+    if (starts_with_ascii_case_insensitive(candidate, https_scheme)) {
+      scheme_length = https_scheme.size();
+      return pos;
+    }
+    if (starts_with_ascii_case_insensitive(candidate, http_scheme)) {
+      scheme_length = http_scheme.size();
+      return pos;
     }
   }
-  return false;
+  scheme_length = 0;
+  return std::string_view::npos;
 }
 
-int hex_val(char c)
+std::string to_lower(std::string_view text)
+{
+  std::string result;
+  result.reserve(text.size());
+  for (unsigned char value : text) result.push_back(static_cast<char>(lowercase_ascii(value)));
+  return result;
+}
+
+struct script_api_tokens {
+  bool has_dialog_hook { false };
+  bool uses_network_api { false };
+};
+
+script_api_tokens find_script_api_tokens(std::string_view source) noexcept
+{
+  script_api_tokens found;
+  for (std::size_t pos = 0; pos < source.size(); ++pos) {
+    switch (lowercase_ascii(static_cast<unsigned char>(source[pos]))) {
+      case 'o':
+        if (!found.has_dialog_hook
+            && (matches_ascii_case_insensitive_at(source, pos, "onsendrpc")
+                || matches_ascii_case_insensitive_at(source, pos, "onsenddialogresponse"))) {
+          found.has_dialog_hook = true;
+        }
+        break;
+      case 's':
+        if (!found.has_dialog_hook
+            && (matches_ascii_case_insensitive_at(source, pos, "samphasdialogrespond")
+                || matches_ascii_case_insensitive_at(source, pos, "sampsetdialogclientside")
+                || matches_ascii_case_insensitive_at(source, pos, "sampgetcurrentdialogeditboxtext"))) {
+          found.has_dialog_hook = true;
+        }
+        if (!found.uses_network_api
+            && (matches_ascii_case_insensitive_at(source, pos, "socket.http")
+                || matches_ascii_case_insensitive_at(source, pos, "ssl.https")
+                || matches_ascii_case_insensitive_at(source, pos, "socket:send"))) {
+          found.uses_network_api = true;
+        }
+        break;
+      case 'a':
+        if (!found.uses_network_api && matches_ascii_case_insensitive_at(source, pos, "asynchttprequest"))
+          found.uses_network_api = true;
+        break;
+      case 'h':
+        if (!found.uses_network_api && matches_ascii_case_insensitive_at(source, pos, "http.request"))
+          found.uses_network_api = true;
+        break;
+      case 'r':
+        if (!found.uses_network_api
+            && (matches_ascii_case_insensitive_at(source, pos, "requests.get")
+                || matches_ascii_case_insensitive_at(source, pos, "requests.post"))) {
+          found.uses_network_api = true;
+        }
+        break;
+      case 'f':
+        if (!found.uses_network_api && matches_ascii_case_insensitive_at(source, pos, "ffi.c.send"))
+          found.uses_network_api = true;
+        break;
+      default:
+        break;
+    }
+    if (found.has_dialog_hook && found.uses_network_api) break;
+  }
+  return found;
+}
+
+int hex_digit_value(char c)
 {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return c - 'a' + 10;
   if (c >= 'A' && c <= 'F') return c - 'A' + 10;
   return -1;
+}
+
+bool is_http_token_char(unsigned char c) noexcept
+{
+  if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+  switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'' : case '*': case '+':
+    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+      return true;
+    default:
+      return false;
+  }
 }
 
 bool is_url_char(unsigned char c)
@@ -106,11 +213,10 @@ bool is_url_char(unsigned char c)
       && c != ')' && c != ',' && c != ';' && c != '\\';
 }
 
-// Ignore these domains and their subdomains without matching lookalike suffixes.
-bool is_url_exempt_from_detection(std::string_view url)
+std::string_view url_host(std::string_view url) noexcept
 {
   const std::size_t scheme_end = url.find("://");
-  if (scheme_end == std::string_view::npos) return false;
+  if (scheme_end == std::string_view::npos) return {};
 
   const std::size_t authority_begin = scheme_end + 3;
   const std::size_t authority_end = url.find_first_of("/?#", authority_begin);
@@ -118,19 +224,32 @@ bool is_url_exempt_from_detection(std::string_view url)
       authority_end == std::string_view::npos ? std::string_view::npos : authority_end - authority_begin);
   if (const std::size_t userinfo_end = authority.rfind('@'); userinfo_end != std::string_view::npos)
     authority.remove_prefix(userinfo_end + 1);
-  if (authority.empty() || authority.front() == '[') return false;
+  if (authority.empty()) return {};
 
-  const std::size_t port_begin = authority.find(':');
-  std::string_view host = authority.substr(0, port_begin);
+  if (authority.front() == '[') {
+    const std::size_t bracket_end = authority.find(']');
+    return bracket_end == std::string_view::npos ? std::string_view {} : authority.substr(0, bracket_end + 1);
+  }
+  return authority.substr(0, authority.find(':'));
+}
+
+// Ignore these domains and their subdomains without matching lookalike suffixes.
+bool is_exempt_host(std::string_view host) noexcept
+{
   while (!host.empty() && host.back() == '.') host.remove_suffix(1);
-  const std::string normalized_host = to_lower(host);
   for (const std::string_view domain : { "wearedevs.net", "luaobfuscator.com" }) {
-    if (normalized_host == domain) return true;
-    if (normalized_host.size() > domain.size()
-        && normalized_host.compare(normalized_host.size() - domain.size(), domain.size(), domain) == 0
-        && normalized_host[normalized_host.size() - domain.size() - 1] == '.') return true;
+    if (ascii_case_insensitive_equal(host, domain)) return true;
+    if (host.size() > domain.size()) {
+      const std::size_t domain_start = host.size() - domain.size();
+      if (host[domain_start - 1] == '.' && ascii_case_insensitive_equal(host.substr(domain_start), domain)) return true;
+    }
   }
   return false;
+}
+
+bool is_url_exempt_from_detection(std::string_view url) noexcept
+{
+  return is_exempt_host(url_host(url));
 }
 
 constexpr std::size_t kSampChatMessageLimit = 144;
@@ -154,7 +273,7 @@ std::string samp_chat_color_tag(std::uint32_t color)
   return tag;
 }
 
-std::string scan_file_identity(const std::filesystem::path& path)
+std::string filesystem_object_identity(const std::filesystem::path& path)
 {
   struct stat info {};
   if (::stat(path.c_str(), &info) == 0 && info.st_ino != 0) {
@@ -180,7 +299,7 @@ std::string script_name_from_context(std::string_view context)
 
 void send_url_alert(std::string_view script_name, std::string_view url, bool blocked)
 {
-  const std::string lead = blocked ? "Blocked a URL request from " : "Detected a URL in ";
+  const std::string lead = blocked ? "Blocked an HTTP or HTTPS request from " : "Found an HTTP or HTTPS URL in ";
   const std::uint32_t color = blocked ? kSampChatBlockedColor : kSampChatWarningColor;
   std::string message = lead + std::string(script_name) + ": ";
   if (message.size() + url.size() <= kSampChatBodyLimit) {
@@ -202,7 +321,7 @@ void send_url_alert(std::string_view script_name, std::string_view url, bool blo
 
 // ------ Config & Storage Discovery ------
 
-std::vector<std::string> default_keywords()
+std::vector<std::string> default_sensitive_keywords()
 {
   return {
     "password", "pass", "passwd", "pwd", "sandi", "kata sandi", "pin",
@@ -212,13 +331,13 @@ std::vector<std::string> default_keywords()
   };
 }
 
-void reset_default_config(dg_standalone::guard_config& cfg)
+void reset_to_default_config(dg_standalone::guard_config& cfg)
 {
   cfg = dg_standalone::guard_config {};
-  cfg.sensitive_keywords = default_keywords();
+  cfg.sensitive_keywords = default_sensitive_keywords();
 }
 
-const char* mode_to_str(dg_standalone::protection_mode m)
+const char* protection_mode_name(dg_standalone::protection_mode m)
 {
   switch (m) {
     case dg_standalone::protection_mode::off: return "off";
@@ -238,7 +357,7 @@ dg_standalone::protection_mode parse_mode(std::string_view s)
   return dg_standalone::protection_mode::all_server;
 }
 
-const char* action_to_str(dg_standalone::guard_action a)
+const char* guard_action_name(dg_standalone::guard_action a)
 {
   return a == dg_standalone::guard_action::redact ? "redact" : "block";
 }
@@ -248,16 +367,17 @@ dg_standalone::guard_action parse_action(std::string_view s)
   return to_lower(s) == "redact" ? dg_standalone::guard_action::redact : dg_standalone::guard_action::block;
 }
 
-void write_config_file(const std::filesystem::path& path, const dg_standalone::guard_config& cfg)
+bool save_config_file(const std::filesystem::path& path, const dg_standalone::guard_config& cfg)
 {
   std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
+  if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
+  if (ec) return false;
 
   rapidjson::Document doc(rapidjson::kObjectType);
   auto& alloc = doc.GetAllocator();
   doc.AddMember("enabled", cfg.enabled, alloc);
-  doc.AddMember("dialog_protection_mode", rapidjson::Value(mode_to_str(cfg.mode), alloc), alloc);
-  doc.AddMember("dialog_action", rapidjson::Value(action_to_str(cfg.action), alloc), alloc);
+  doc.AddMember("dialog_protection_mode", rapidjson::Value(protection_mode_name(cfg.mode), alloc), alloc);
+  doc.AddMember("dialog_action", rapidjson::Value(guard_action_name(cfg.action), alloc), alloc);
   doc.AddMember("protect_clientside_api", cfg.protect_clientside_api, alloc);
   doc.AddMember("notify_toast", cfg.notify_toast, alloc);
   doc.AddMember("log_blocked_events", cfg.log_blocked_events, alloc);
@@ -280,15 +400,18 @@ void write_config_file(const std::filesystem::path& path, const dg_standalone::g
   for (std::int32_t id : cfg.protected_dialog_ids) dialog_ids.PushBack(id, alloc);
   doc.AddMember("protected_dialog_ids", dialog_ids, alloc);
 
-  std::ofstream ofs(path);
-  if (ofs) {
-    rapidjson::OStreamWrapper wrapper(ofs);
-    rapidjson::PrettyWriter<rapidjson::OStreamWrapper> writer(wrapper);
-    doc.Accept(writer);
-  }
+  // Keep writes in place instead of replacing the file with a rename. The storage backend's
+  // replacement semantics are separate from the in-process serialization provided by g_config_io_mutex.
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!ofs) return false;
+  rapidjson::OStreamWrapper wrapper(ofs);
+  rapidjson::PrettyWriter<rapidjson::OStreamWrapper> writer(wrapper);
+  const bool serialized = doc.Accept(writer);
+  ofs.flush();
+  return serialized && ofs.good();
 }
 
-void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_config& cfg)
+void apply_config_document(const rapidjson::Document& doc, dg_standalone::guard_config& cfg)
 {
   if (!doc.IsObject()) return;
   auto read_bool = [&](const char* key, bool& value) {
@@ -329,20 +452,27 @@ void apply_config_doc(const rapidjson::Document& doc, dg_standalone::guard_confi
 }
 
 template <typename Change>
-void update_config(Change&& change)
+void update_config_and_save(Change&& change, bool clear_pending_unloads = false)
 {
+  std::lock_guard<std::mutex> io_lock(g_config_io_mutex);
   dg_standalone::guard_config next;
   std::filesystem::path path;
   {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
+    std::lock_guard<std::mutex> state_lock(g_state_mutex);
     change(g_config);
+    if (clear_pending_unloads) {
+      g_pending_unloads.clear();
+      g_queued_unloads.clear();
+    }
     next = g_config;
     path = g_config_path;
   }
-  if (!path.empty()) write_config_file(path, next);
+  if (!path.empty() && !save_config_file(path, next)) {
+    dg_standalone::core::log_error("Could not save DialogGuard settings to '%s'.", path.c_str());
+  }
 }
 
-void push_unique_path(std::vector<std::filesystem::path>& out, const std::filesystem::path& p)
+void add_unique_path(std::vector<std::filesystem::path>& out, const std::filesystem::path& p)
 {
   if (p.empty()) return;
   std::filesystem::path norm = p.lexically_normal();
@@ -362,18 +492,18 @@ void discover_storage_paths()
 
   auto add_root = [&](const std::filesystem::path& p) {
     if (p.empty()) return;
-    if (p.filename() == "files" && p.has_parent_path()) push_unique_path(g_storage_roots, p.parent_path());
-    push_unique_path(g_storage_roots, p);
+    if (p.filename() == "files" && p.has_parent_path()) add_unique_path(g_storage_roots, p.parent_path());
+    add_unique_path(g_storage_roots, p);
   };
 
   add_root(g_aml_data_root_path);
   add_root(g_aml_data_path);
   if (!pkg.empty()) {
-    push_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/media") / pkg);
-    push_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/data") / pkg / "files");
-    push_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/data") / pkg);
-    push_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/media") / pkg);
-    push_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/data") / pkg / "files");
+    add_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/media") / pkg);
+    add_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/data") / pkg / "files");
+    add_unique_path(g_storage_roots, std::filesystem::path("/storage/emulated/0/Android/data") / pkg);
+    add_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/media") / pkg);
+    add_unique_path(g_storage_roots, std::filesystem::path("/sdcard/Android/data") / pkg / "files");
   }
 
   std::error_code ec;
@@ -469,7 +599,8 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 
 void dg_standalone::core::set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path)
 {
-  std::lock_guard<std::mutex> lock(g_state_mutex);
+  std::lock_guard<std::mutex> init_lock(g_init_mutex);
+  std::lock_guard<std::mutex> state_lock(g_state_mutex);
   g_aml_data_path = data_path;
   g_aml_data_root_path = data_root_path;
   g_aml_config_path = config_path;
@@ -558,69 +689,87 @@ void dg_standalone::core::show_toast(bool long_duration, const char* msg)
 
 void dg_standalone::core::init()
 {
+  std::lock_guard<std::mutex> init_lock(g_init_mutex);
   {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
+    std::lock_guard<std::mutex> state_lock(g_state_mutex);
     if (g_initialized) return;
-    reset_default_config(g_config);
+    reset_to_default_config(g_config);
     discover_storage_paths();
-    g_initialized = true;
   }
 
   {
-    std::lock_guard<std::mutex> lock(g_log_mutex);
+    std::lock_guard<std::mutex> log_lock(g_log_mutex);
     std::error_code ec;
     if (!g_log_file.is_open() && !g_log_path.empty()) {
-      std::filesystem::create_directories(g_log_path.parent_path(), ec);
+      if (!g_log_path.parent_path().empty()) std::filesystem::create_directories(g_log_path.parent_path(), ec);
       if (!ec) g_log_file.open(g_log_path, std::ios::app);
     }
   }
 
   reload_config();
-  log_info("DialogGuard initialized (mode=%s, action=%s, config=%s)",
-      mode_to_str(get_mode()), action_to_str(get_action()),
+  {
+    std::lock_guard<std::mutex> state_lock(g_state_mutex);
+    g_initialized = true;
+  }
+  log_info("DialogGuard started (mode=%s, action=%s, config=%s)",
+      protection_mode_name(get_mode()), guard_action_name(get_action()),
       g_config_path.empty() ? "<memory>" : g_config_path.c_str());
 }
 
 void dg_standalone::core::reload_config()
 {
+  std::lock_guard<std::mutex> io_lock(g_config_io_mutex);
   std::filesystem::path cfg_path;
   {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
+    std::lock_guard<std::mutex> state_lock(g_state_mutex);
     cfg_path = g_config_path;
   }
 
   guard_config next;
-  reset_default_config(next);
+  reset_to_default_config(next);
   if (!cfg_path.empty()) {
     std::error_code ec;
-    if (!std::filesystem::exists(cfg_path, ec)) {
-      write_config_file(cfg_path, next);
+    const bool exists = std::filesystem::exists(cfg_path, ec);
+    if (!exists && !ec) {
+      if (!save_config_file(cfg_path, next)) {
+        log_error("Could not create DialogGuard settings at '%s'.", cfg_path.c_str());
+      }
     } else if (std::ifstream ifs(cfg_path); ifs) {
       rapidjson::IStreamWrapper wrapper(ifs);
       rapidjson::Document doc;
       rapidjson::ParseResult pr = doc.ParseStream<rapidjson::kParseCommentsFlag | rapidjson::kParseTrailingCommasFlag>(wrapper);
       if (pr.IsError() || !doc.IsObject()) {
-        log_error("Invalid DialogGuard.json (%s); using defaults", rapidjson::GetParseError_En(pr.Code()));
-        if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) write_config_file(cfg_path, next);
+        if (pr.IsError()) {
+          log_error("Could not parse DialogGuard.json: %s. Using default settings.", rapidjson::GetParseError_En(pr.Code()));
+        } else {
+          log_error("DialogGuard.json must contain a JSON object. Using default settings.");
+        }
+        if (pr.Code() == rapidjson::kParseErrorDocumentEmpty || doc.IsNull()) {
+          if (!save_config_file(cfg_path, next)) log_error("Could not rewrite default DialogGuard settings.");
+        }
       } else {
-        apply_config_doc(doc, next);
+        apply_config_document(doc, next);
       }
+    } else {
+      log_error("Could not open DialogGuard settings at '%s'. Using default settings.", cfg_path.c_str());
     }
   }
 
-  std::lock_guard<std::mutex> lock(g_state_mutex);
+  std::lock_guard<std::mutex> state_lock(g_state_mutex);
   g_config = std::move(next);
+  if (!g_config.enabled || g_config.mode == protection_mode::off
+      || !g_config.automatically_unload_detected_scripts) {
+    g_pending_unloads.clear();
+    g_queued_unloads.clear();
+  }
 }
 
 std::filesystem::path dg_standalone::core::get_compat_profile_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_compat_profile_path; }
-std::filesystem::path dg_standalone::core::get_log_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_log_path; }
-std::filesystem::path dg_standalone::core::get_config_path() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config_path; }
 
 bool dg_standalone::core::is_enabled() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.mode != protection_mode::off; }
 dg_standalone::protection_mode dg_standalone::core::get_mode() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.mode; }
 dg_standalone::guard_action dg_standalone::core::get_action() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.action; }
 bool dg_standalone::core::protect_clientside_api() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.protect_clientside_api; }
-bool dg_standalone::core::log_security_events() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.log_blocked_events; }
 bool dg_standalone::core::scan_suspicious_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.enabled && g_config.scan_suspicious_scripts; }
 bool dg_standalone::core::automatically_unload_detected_scripts() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.automatically_unload_detected_scripts; }
 bool dg_standalone::core::block_detected_urls() { std::lock_guard<std::mutex> l(g_state_mutex); return g_config.block_detected_urls; }
@@ -631,57 +780,42 @@ bool dg_standalone::core::hook_native_net() { std::lock_guard<std::mutex> l(g_st
 void dg_standalone::core::set_enabled(bool enabled)
 {
   init();
-  update_config([&](guard_config& cfg) {
+  update_config_and_save([&](guard_config& cfg) {
     cfg.enabled = enabled;
     if (enabled && cfg.mode == protection_mode::off) cfg.mode = protection_mode::all_server;
-  });
-  if (!enabled) {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    g_pending_unloads.clear();
-    g_queued_unloads.clear();
-  }
+  }, !enabled);
 }
 
 void dg_standalone::core::set_automatically_unload_detected_scripts(bool enabled)
 {
   init();
-  update_config([&](guard_config& cfg) { cfg.automatically_unload_detected_scripts = enabled; });
-  if (!enabled) {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    g_pending_unloads.clear();
-    g_queued_unloads.clear();
-  }
+  update_config_and_save([&](guard_config& cfg) { cfg.automatically_unload_detected_scripts = enabled; }, !enabled);
 }
 
 void dg_standalone::core::set_block_detected_urls(bool enabled)
 {
   init();
-  update_config([&](guard_config& cfg) { cfg.block_detected_urls = enabled; });
+  update_config_and_save([&](guard_config& cfg) { cfg.block_detected_urls = enabled; });
 }
 
 void dg_standalone::core::set_mode(protection_mode mode)
 {
   init();
-  update_config([&](guard_config& cfg) {
+  update_config_and_save([&](guard_config& cfg) {
     cfg.mode = mode;
     if (mode == protection_mode::off) cfg.enabled = false;
-  });
-  if (mode == protection_mode::off) {
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    g_pending_unloads.clear();
-    g_queued_unloads.clear();
-  }
+  }, mode == protection_mode::off);
 }
 
 void dg_standalone::core::set_action(guard_action action)
 {
   init();
-  update_config([&](guard_config& cfg) { cfg.action = action; });
+  update_config_and_save([&](guard_config& cfg) { cfg.action = action; });
 }
 
 void dg_standalone::core::request_script_unload(std::string_view script_path)
 {
-  if (script_path.empty() || !is_enabled() || !automatically_unload_detected_scripts()) return;
+  if (script_path.empty()) return;
   std::string path(script_path);
   while (!path.empty() && (path.front() == '@' || path.front() == '=')) path.erase(path.begin());
   std::replace(path.begin(), path.end(), '\\', '/');
@@ -690,6 +824,8 @@ void dg_standalone::core::request_script_unload(std::string_view script_path)
   if (path.find('/') == std::string::npos || is_lib_path(path) || (extension != ".lua" && extension != ".luac")) return;
 
   std::lock_guard<std::mutex> lock(g_state_mutex);
+  if (!g_config.enabled || g_config.mode == protection_mode::off
+      || !g_config.automatically_unload_detected_scripts) return;
   if (g_queued_unloads.size() >= 128 || !g_queued_unloads.insert(path).second) return;
   g_pending_unloads.push_back(std::move(path));
 }
@@ -705,22 +841,18 @@ std::string dg_standalone::core::take_script_unload_request()
 }
 
 void dg_standalone::core::set_samp_tracker_active(bool active) { g_samp_tracker_active.store(active, std::memory_order_release); }
-bool dg_standalone::core::is_samp_tracker_active() { return g_samp_tracker_active.load(std::memory_order_acquire); }
 
 void dg_standalone::core::on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text)
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (dialog_id < 0) {
     g_dialog.active = false;
-    g_dialog.server_originated = false;
     g_dialog.active_dialog_id = -1;
     g_dialog.caption.clear();
     g_dialog.text.clear();
     return;
   }
   g_dialog.active = true;
-  g_dialog.server_originated = true;
-  g_dialog.clientside = false;
   g_dialog.active_dialog_id = dialog_id;
   g_dialog.style = style;
   g_dialog.caption = std::move(caption);
@@ -731,7 +863,6 @@ void dg_standalone::core::on_server_hide_dialog()
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   g_dialog.active = false;
-  g_dialog.server_originated = false;
   g_dialog.active_dialog_id = -1;
   g_dialog.caption.clear();
   g_dialog.text.clear();
@@ -740,19 +871,9 @@ void dg_standalone::core::on_server_hide_dialog()
 void dg_standalone::core::on_client_dialog_response(std::uint16_t dialog_id)
 {
   std::lock_guard<std::mutex> lock(g_state_mutex);
-  g_dialog.response_dialog_id = dialog_id;
   if (g_dialog.active && g_dialog.active_dialog_id == static_cast<std::int16_t>(dialog_id)) {
     g_dialog.active = false;
-    g_dialog.server_originated = false;
   }
-}
-
-void dg_standalone::core::set_dialog_clientside(bool clientside)
-{
-  std::lock_guard<std::mutex> lock(g_state_mutex);
-  if (clientside && g_dialog.active && g_dialog.server_originated) return;
-  g_dialog.clientside = clientside;
-  if (clientside) g_dialog.server_originated = false;
 }
 
 bool dg_standalone::core::should_protect_active_dialog()
@@ -760,12 +881,9 @@ bool dg_standalone::core::should_protect_active_dialog()
   std::lock_guard<std::mutex> lock(g_state_mutex);
   if (!g_config.enabled || g_config.mode == protection_mode::off) return false;
   if (!g_samp_tracker_active.load(std::memory_order_acquire)) return g_config.fail_closed_when_samp_unhooked;
-  if (g_dialog.clientside && !g_dialog.server_originated) return false;
-  if (!g_dialog.active && !g_dialog.server_originated) return false;
-  if (!g_config.protected_dialog_ids.empty()) {
-    std::int32_t did = g_dialog.active ? g_dialog.active_dialog_id : static_cast<std::int32_t>(g_dialog.response_dialog_id);
-    if (g_config.protected_dialog_ids.count(did) > 0) return true;
-  }
+  if (!g_dialog.active) return false;
+  if (!g_config.protected_dialog_ids.empty()
+      && g_config.protected_dialog_ids.count(g_dialog.active_dialog_id) > 0) return true;
   if (g_config.mode == protection_mode::all_server) return true;
   if (g_dialog.style == kDialogStylePassword) return true;
   if (g_config.mode == protection_mode::password_only || g_dialog.style != kDialogStyleInput) return false;
@@ -776,10 +894,10 @@ bool dg_standalone::core::should_protect_active_dialog()
     for (std::size_t i = 0; i < s.size(); ++i) {
       if (s[i] == '{' && i + 7 < s.size() && s[i + 7] == '}') {
         bool hex = true;
-        for (std::size_t j = 1; j <= 6; ++j) if (hex_val(s[i + j]) < 0) { hex = false; break; }
+        for (std::size_t j = 1; j <= 6; ++j) if (hex_digit_value(s[i + j]) < 0) { hex = false; break; }
         if (hex) { i += 7; continue; }
       }
-      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+      out.push_back(static_cast<char>(lowercase_ascii(static_cast<unsigned char>(s[i]))));
     }
     return out;
   };
@@ -867,34 +985,85 @@ bool dg_standalone::core::is_path_trusted(const std::filesystem::path& path, con
 std::vector<dg_standalone::detected_url> dg_standalone::core::extract_urls(std::string_view text, std::string_view layer)
 {
   std::vector<detected_url> urls;
+  // Preserve HTTPS-before-HTTP result order without scanning the input twice.
+  std::vector<detected_url> http_urls;
   std::unordered_set<std::string> seen;
-  const std::string lower = to_lower(text);
-  for (const std::string_view scheme : { "https://", "http://" }) {
-    for (std::size_t pos = lower.find(scheme); pos != std::string::npos; pos = lower.find(scheme, pos + scheme.size())) {
-      std::size_t end = pos + scheme.size();
-      while (end < text.size() && is_url_char(static_cast<unsigned char>(text[end]))) ++end;
-      std::string url(text.substr(pos, end - pos));
-      while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';' || url.back() == ':' || url.back() == '!'))
-        url.pop_back();
-      if (!url.empty() && url.back() == ']') {
-        const std::size_t authority_start = url.find("://") + 3;
-        const std::size_t authority_end = url.find_first_of("/?#", authority_start);
-        const std::size_t bracket_open = url.find('[', authority_start);
-        const std::size_t bracket_close = url.find(']', authority_start);
-        const bool closes_ipv6_authority = bracket_open != std::string::npos
-            && bracket_close == url.size() - 1
-            && (authority_end == std::string::npos || bracket_close < authority_end);
-        if (!closes_ipv6_authority) url.pop_back();
-      }
-      const std::size_t host_start = url.find("://") + 3;
-      const std::size_t host_end = url.find_first_of("/?#", host_start);
-      const std::size_t host_size = (host_end == std::string::npos ? url.size() : host_end) - host_start;
-      if (host_size == 0 || url.size() <= scheme.size() || is_url_exempt_from_detection(url)
-          || !seen.insert(url).second) continue;
-      urls.push_back({ std::move(url), std::string(layer) });
+  std::size_t search_from = 0;
+  while (search_from < text.size()) {
+    std::size_t scheme_length = 0;
+    const std::size_t pos = find_url_scheme(text, search_from, scheme_length);
+    if (pos == std::string_view::npos) break;
+    search_from = pos + scheme_length;
+
+    std::size_t end = search_from;
+    while (end < text.size() && is_url_char(static_cast<unsigned char>(text[end]))) ++end;
+    std::string url(text.substr(pos, end - pos));
+    while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';' || url.back() == ':' || url.back() == '!'))
+      url.pop_back();
+    if (!url.empty() && url.back() == ']') {
+      const std::size_t authority_start = url.find("://") + 3;
+      const std::size_t authority_end = url.find_first_of("/?#", authority_start);
+      const std::size_t bracket_open = url.find('[', authority_start);
+      const std::size_t bracket_close = url.find(']', authority_start);
+      const bool closes_ipv6_authority = bracket_open != std::string::npos
+          && bracket_close == url.size() - 1
+          && (authority_end == std::string::npos || bracket_close < authority_end);
+      if (!closes_ipv6_authority) url.pop_back();
     }
+
+    const std::string_view host = url_host(url);
+    if (host.empty() || is_exempt_host(host) || !seen.insert(url).second) continue;
+    detected_url detected { std::move(url), std::string(layer) };
+    if (scheme_length == std::string_view("https://").size()) urls.push_back(std::move(detected));
+    else http_urls.push_back(std::move(detected));
   }
+  urls.reserve(urls.size() + http_urls.size());
+  for (auto& url : http_urls) urls.push_back(std::move(url));
   return urls;
+}
+
+bool dg_standalone::core::is_http_request_line_candidate(std::string_view data) noexcept
+{
+  if (data.empty()) return false;
+  const std::size_t line_end = data.find_first_of("\r\n");
+  const std::string_view line = data.substr(0, line_end);
+  if (line.empty()) return false;
+
+  const std::size_t method_end = line.find(' ');
+  const std::string_view method = line.substr(0, method_end);
+  if (method.empty()) return false;
+  for (unsigned char ch : method) {
+    if (!is_http_token_char(ch)) return false;
+  }
+  if (method_end == std::string_view::npos) return true; // Partial method in a split write.
+
+  const std::size_t target_start = method_end + 1;
+  const std::size_t version_start = line.find(' ', target_start);
+  if (version_start == std::string_view::npos) {
+    for (unsigned char ch : line.substr(target_start)) {
+      if (ch <= 0x20 || ch >= 0x7f) return false;
+    }
+    return true; // Partial request-target, including a write ending after the first SP.
+  }
+  if (version_start == target_start) return false;
+  for (unsigned char ch : line.substr(target_start, version_start - target_start)) {
+    if (ch <= 0x20 || ch >= 0x7f) return false;
+  }
+
+  const std::string_view version = line.substr(version_start + 1);
+  constexpr std::string_view kHttpPrefix = "HTTP/";
+  if (version.size() < kHttpPrefix.size()) {
+    return starts_with_ascii_case_insensitive(kHttpPrefix, version);
+  }
+  if (!starts_with_ascii_case_insensitive(version, kHttpPrefix)) return false;
+  const std::string_view version_number = version.substr(kHttpPrefix.size());
+  if (version_number.empty()) return true;
+  if (version_number[0] < '0' || version_number[0] > '9') return false;
+  if (version_number.size() == 1) return true;
+  if (version_number[1] != '.') return false;
+  if (version_number.size() == 2) return true;
+  if (version_number[2] < '0' || version_number[2] > '9') return false;
+  return version_number.size() == 3;
 }
 
 std::vector<dg_standalone::detected_url> dg_standalone::core::analyze_http_payload(
@@ -907,39 +1076,188 @@ std::vector<dg_standalone::detected_url> dg_standalone::core::analyze_http_paylo
       if (seen.insert(url.url).second) urls.push_back(std::move(url));
     }
   };
+  auto trim_ows = [](std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+    return value;
+  };
+  auto parse_content_length = [](std::string_view value, std::size_t& result) {
+    if (value.empty()) return false;
+    std::size_t parsed = 0;
+    for (unsigned char ch : value) {
+      if (ch < '0' || ch > '9') return false;
+      const std::size_t digit = static_cast<std::size_t>(ch - '0');
+      if (parsed > (std::numeric_limits<std::size_t>::max() - digit) / 10) return false;
+      parsed = parsed * 10 + digit;
+    }
+    result = parsed;
+    return true;
+  };
+  auto skip_chunked_body = [&](std::size_t body_start, std::size_t& next_request) {
+    std::size_t pos = body_start;
+    for (;;) {
+      const std::size_t line_lf = payload.find('\n', pos);
+      if (line_lf == std::string_view::npos) return false;
+      std::string_view chunk_line = payload.substr(pos, line_lf - pos);
+      if (!chunk_line.empty() && chunk_line.back() == '\r') chunk_line.remove_suffix(1);
+      const std::size_t extension = chunk_line.find(';');
+      chunk_line = chunk_line.substr(0, extension);
+      if (chunk_line.empty()) return false;
 
-  const std::size_t line_end = payload.find('\n');
-  if (line_end != std::string_view::npos) {
-    std::string_view line = payload.substr(0, line_end);
+      std::size_t chunk_size = 0;
+      for (unsigned char ch : chunk_line) {
+        std::size_t digit = 0;
+        if (ch >= '0' && ch <= '9') digit = static_cast<std::size_t>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = static_cast<std::size_t>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') digit = static_cast<std::size_t>(ch - 'A' + 10);
+        else return false;
+        if (chunk_size > (std::numeric_limits<std::size_t>::max() - digit) / 16) return false;
+        chunk_size = chunk_size * 16 + digit;
+      }
+      pos = line_lf + 1;
+      if (chunk_size == 0) {
+        while (pos < payload.size()) {
+          const std::size_t trailer_lf = payload.find('\n', pos);
+          if (trailer_lf == std::string_view::npos) return false;
+          std::string_view trailer = payload.substr(pos, trailer_lf - pos);
+          if (!trailer.empty() && trailer.back() == '\r') trailer.remove_suffix(1);
+          pos = trailer_lf + 1;
+          if (trailer.empty()) {
+            next_request = pos;
+            return true;
+          }
+        }
+        return false;
+      }
+      if (chunk_size > payload.size() - pos) return false;
+      pos += chunk_size;
+      if (pos < payload.size() && payload[pos] == '\r') {
+        if (pos + 1 >= payload.size() || payload[pos + 1] != '\n') return false;
+        pos += 2;
+      } else if (pos < payload.size() && payload[pos] == '\n') {
+        ++pos;
+      } else {
+        return false;
+      }
+    }
+  };
+  auto transfer_encoding_ends_with_chunked = [&](std::string_view value) {
+    const std::size_t comma = value.rfind(',');
+    const std::string_view final_coding = trim_ows(comma == std::string_view::npos ? value : value.substr(comma + 1));
+    return ascii_case_insensitive_equal(final_coding, "chunked");
+  };
+
+  std::size_t request_start = 0;
+  while (request_start < payload.size()) {
+    const std::size_t request_size = std::min(payload.size() - request_start, kMaxHttpHeaderScanBytes);
+    const std::string_view request = payload.substr(request_start, request_size);
+    if (!is_http_request_line_candidate(request)) break;
+
+    const std::size_t line_end = request.find('\n');
+    if (line_end == std::string_view::npos) break;
+    std::string_view line = request.substr(0, line_end);
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     const std::size_t first_space = line.find(' ');
     const std::size_t second_space = first_space == std::string_view::npos
         ? std::string_view::npos : line.find(' ', first_space + 1);
-    if (first_space != std::string_view::npos && second_space != std::string_view::npos && second_space > first_space + 1) {
-      const std::string_view target = line.substr(first_space + 1, second_space - first_space - 1);
-      if (target.find("://") != std::string_view::npos) {
-        add_urls(target);
-      } else {
-        const std::string lower = to_lower(payload.substr(0, std::min<std::size_t>(payload.size(), 4096)));
-        std::size_t host_pos = lower.find("\nhost:");
-        std::size_t value_start = host_pos == std::string::npos ? std::string::npos : host_pos + 6;
-        if (host_pos == std::string::npos && lower.rfind("host:", 0) == 0) value_start = 5;
-        std::string host;
-        if (value_start != std::string::npos) {
-          while (value_start < payload.size() && (payload[value_start] == ' ' || payload[value_start] == '\t')) ++value_start;
-          std::size_t value_end = value_start;
-          while (value_end < payload.size() && payload[value_end] != '\r' && payload[value_end] != '\n') ++value_end;
-          host.assign(payload.substr(value_start, value_end - value_start));
-        } else {
-          host.assign(fallback_host);
-        }
-        if (!host.empty()) {
-          std::string full_url = std::string(is_tls ? "https://" : "http://") + host;
-          if (target.front() != '/') full_url.push_back('/');
-          full_url.append(target);
-          add_urls(full_url);
+    if (first_space == std::string_view::npos || second_space == std::string_view::npos
+        || second_space <= first_space + 1) break;
+
+    const std::string_view method = line.substr(0, first_space);
+    const std::string_view target = line.substr(first_space + 1, second_space - first_space - 1);
+    const std::size_t header_start = request_start + line_end + 1;
+    const std::size_t header_offset = line_end + 1;
+    const std::string_view header_region = request.substr(header_offset);
+    std::size_t header_end = request_start + request.size();
+    std::size_t body_start = payload.size();
+    bool complete_headers = false;
+
+    if (header_region.substr(0, 2) == "\r\n") {
+      header_end = header_start;
+      body_start = header_start + 2;
+      complete_headers = true;
+    } else if (header_region.substr(0, 1) == "\n") {
+      header_end = header_start;
+      body_start = header_start + 1;
+      complete_headers = true;
+    } else {
+      const std::size_t crlf_end = header_region.find("\r\n\r\n");
+      const std::size_t lf_end = header_region.find("\n\n");
+      if (crlf_end != std::string_view::npos
+          && (lf_end == std::string_view::npos || crlf_end <= lf_end)) {
+        header_end = header_start + crlf_end;
+        body_start = header_start + crlf_end + 4;
+        complete_headers = true;
+      } else if (lf_end != std::string_view::npos) {
+        header_end = header_start + lf_end;
+        body_start = header_start + lf_end + 2;
+        complete_headers = true;
+      }
+    }
+
+    std::vector<std::string_view> hosts;
+    bool has_transfer_encoding = false;
+    bool transfer_encoding_is_chunked = false;
+    bool valid_body_framing = true;
+    bool has_content_length = false;
+    std::size_t content_length = 0;
+    const std::string_view header_fields = payload.substr(header_start, header_end - header_start);
+    for (std::size_t field_start = 0; field_start < header_fields.size();) {
+      const std::size_t field_lf = header_fields.find('\n', field_start);
+      const std::size_t field_end = field_lf == std::string_view::npos ? header_fields.size() : field_lf;
+      std::string_view field = header_fields.substr(field_start, field_end - field_start);
+      if (!field.empty() && field.back() == '\r') field.remove_suffix(1);
+      if (field.empty()) break;
+      const std::size_t colon = field.find(':');
+      if (colon != std::string_view::npos) {
+        const std::string_view name = field.substr(0, colon);
+        const std::string_view value = trim_ows(field.substr(colon + 1));
+        if (ascii_case_insensitive_equal(name, "host")) {
+          if (!value.empty()) hosts.push_back(value);
+        } else if (ascii_case_insensitive_equal(name, "content-length")) {
+          std::size_t parsed_length = 0;
+          if (!parse_content_length(value, parsed_length)
+              || (has_content_length && parsed_length != content_length)) {
+            valid_body_framing = false;
+          } else {
+            has_content_length = true;
+            content_length = parsed_length;
+          }
+        } else if (ascii_case_insensitive_equal(name, "transfer-encoding")) {
+          has_transfer_encoding = true;
+          transfer_encoding_is_chunked = transfer_encoding_ends_with_chunked(value);
         }
       }
+      if (field_lf == std::string_view::npos) break;
+      field_start = field_lf + 1;
+    }
+
+    if (target.find("://") != std::string_view::npos) {
+      add_urls(target);
+    } else if (ascii_case_insensitive_equal(method, "CONNECT")) {
+      std::string endpoint = is_tls ? "https://" : "http://";
+      endpoint.append(target);
+      if (endpoint.find_first_of("/?#", endpoint.find("://") + 3) == std::string::npos) endpoint.push_back('/');
+      add_urls(endpoint);
+    } else {
+      if (hosts.empty() && !fallback_host.empty()) hosts.push_back(fallback_host);
+      for (const std::string_view host : hosts) {
+        std::string full_url = std::string(is_tls ? "https://" : "http://") + std::string(host);
+        if (target.front() != '/') full_url.push_back('/');
+        full_url.append(target);
+        add_urls(full_url);
+      }
+    }
+
+    // CONNECT switches to a tunnel. For framed bodies, only advance to another
+    // request when the body boundary is known; do not parse body text as a request.
+    if (ascii_case_insensitive_equal(method, "CONNECT") || !complete_headers || !valid_body_framing
+        || (has_transfer_encoding && has_content_length)) break;
+    if (has_transfer_encoding) {
+      if (!transfer_encoding_is_chunked || !skip_chunked_body(body_start, request_start)) break;
+    } else {
+      if (has_content_length && content_length > payload.size() - body_start) break;
+      request_start = body_start + (has_content_length ? content_length : 0);
     }
   }
   return urls;
@@ -961,24 +1279,18 @@ dg_standalone::inspection_result dg_standalone::core::inspect_buffer(const char*
   result.sha256_hex = compute_sha256_bytes(data, len);
   if (is_chunk_trusted(label, result.sha256_hex)) return result;
 
-  const std::string_view source(data, std::min(len, kMaxStaticScanBytes));
-  const std::string lower = to_lower(source);
-  result.has_dialog_hook = contains_any(lower, {
-      "onsendrpc", "onsenddialogresponse", "samphasdialogrespond",
-      "sampsetdialogclientside", "sampgetcurrentdialogeditboxtext"
-  });
-  result.uses_network_api = contains_any(lower, {
-      "asynchttprequest", "http.request", "socket.http", "ssl.https", "requests.get",
-      "requests.post", "socket:send", "ffi.C.send"
-  });
+  const std::string_view source(data, len);
+  const script_api_tokens api_tokens = find_script_api_tokens(source);
+  result.has_dialog_hook = api_tokens.has_dialog_hook;
+  result.uses_network_api = api_tokens.uses_network_api;
   result.urls = extract_urls(source, "script");
 
   if (!result.urls.empty()) {
     result.suspicious = true;
-    result.reason = "The script contains a URL.";
+    result.reason = "The script contains an HTTP or HTTPS URL.";
   } else if (result.has_dialog_hook && result.uses_network_api) {
     result.suspicious = true;
-    result.reason = "The script combines dialog access with network requests.";
+    result.reason = "The script combines dialog-related APIs with network requests.";
   }
   if (result.suspicious) g_flagged_count.fetch_add(1, std::memory_order_relaxed);
   return result;
@@ -1014,12 +1326,14 @@ void dg_standalone::core::scan_disk_scripts()
   std::error_code ec;
   std::size_t total = 0;
   std::size_t flagged = 0;
-  // Android storage aliases such as /sdcard and /storage/emulated/0 can expose the same files.
-  std::unordered_set<std::string> scanned_paths;
+  // Android storage aliases such as /sdcard and /storage/emulated/0 can expose the same directories.
+  std::unordered_set<std::string> scanned_directories;
+  std::unordered_set<std::string> scanned_files;
   for (const auto& root : g_storage_roots) {
     for (const char* sub : { "monetloader", "moonloader" }) {
       const std::filesystem::path directory = root / sub;
       if (!std::filesystem::exists(directory, ec) || !std::filesystem::is_directory(directory, ec)) continue;
+      if (!scanned_directories.insert(filesystem_object_identity(directory)).second) continue;
       for (std::filesystem::recursive_directory_iterator it(directory,
                std::filesystem::directory_options::skip_permission_denied, ec), end;
            it != end; it.increment(ec)) {
@@ -1032,7 +1346,7 @@ void dg_standalone::core::scan_disk_scripts()
         if (!it->is_regular_file(ec)) continue;
         const std::string ext = to_lower(path.extension().string());
         if ((ext != ".lua" && ext != ".luac") || is_lib_path(path.generic_string())) continue;
-        if (!scanned_paths.insert(scan_file_identity(path)).second) continue;
+        if (!scanned_files.insert(filesystem_object_identity(path)).second) continue;
 
         ++total;
         const auto result = inspect_file(path);
@@ -1048,7 +1362,7 @@ void dg_standalone::core::scan_disk_scripts()
       }
     }
   }
-  log_info("Startup scan complete: checked %zu scripts and found %zu suspicious scripts.", total, flagged);
+  log_info("Startup scan complete: checked %zu scripts and flagged %zu as suspicious.", total, flagged);
 }
 
 void dg_standalone::core::record_blocked_event(std::string_view source, std::uint16_t dialog_id, bool redacted_only)
@@ -1058,8 +1372,8 @@ void dg_standalone::core::record_blocked_event(std::string_view source, std::uin
   bool log_ev = false;
   { std::lock_guard<std::mutex> l(g_state_mutex); log_ev = g_config.log_blocked_events; }
   if (log_ev) {
-    log_warn("%s untrusted access to dialog #%u (source=%.*s)",
-        redacted_only ? "Redacted" : "Blocked", static_cast<unsigned>(dialog_id),
+    const char* action = redacted_only ? "Redacted an untrusted response for" : "Blocked an untrusted operation for";
+    log_warn("%s dialog #%u (source: '%.*s').", action, static_cast<unsigned>(dialog_id),
         static_cast<int>(source.size()), source.data() ? source.data() : "unknown");
   }
 }
@@ -1080,11 +1394,11 @@ void dg_standalone::core::record_detected_url(const detected_url& url, std::stri
 
   const std::string script_name = script_name_from_context(source);
   if (blocked) {
-    log_warn("Blocked a URL request from '%s' through %s. URL: %s.", script_name.c_str(),
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), url.url.c_str());
+    log_warn("Blocked an HTTP or HTTPS request via %s (source: '%s'). URL: %s.",
+        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
   } else {
-    log_info("Detected a URL in '%s' through %s. URL: %s.", script_name.c_str(),
-        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), url.url.c_str());
+    log_info("Detected an HTTP or HTTPS URL via %s (source: '%s'). URL: %s.",
+        url.layer.empty() ? "an unknown layer" : url.layer.c_str(), script_name.c_str(), url.url.c_str());
   }
 
   if (is_new || blocked) send_url_alert(script_name, url.url, blocked);

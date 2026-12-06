@@ -76,14 +76,11 @@ void log_error(const char* fmt, ...);
 void show_toast(bool long_duration, const char* msg);
 
 std::filesystem::path get_compat_profile_path();
-std::filesystem::path get_log_path();
-std::filesystem::path get_config_path();
 
 bool is_enabled();
 protection_mode get_mode();
 guard_action get_action();
 bool protect_clientside_api();
-bool log_security_events();
 bool scan_suspicious_scripts();
 bool automatically_unload_detected_scripts();
 bool block_detected_urls();
@@ -95,12 +92,10 @@ void request_script_unload(std::string_view script_path);
 std::string take_script_unload_request();
 
 void set_samp_tracker_active(bool active);
-bool is_samp_tracker_active();
 
 void on_server_show_dialog(std::int16_t dialog_id, std::uint8_t style, std::string caption, std::string text);
 void on_server_hide_dialog();
 void on_client_dialog_response(std::uint16_t dialog_id);
-void set_dialog_clientside(bool clientside);
 bool should_protect_active_dialog();
 
 std::string compute_sha256_bytes(const void* data, std::size_t len);
@@ -109,6 +104,7 @@ bool is_lib_path(std::string_view path);
 bool is_chunk_trusted(std::string_view chunk_name, const std::string& sha256_hex);
 bool is_path_trusted(const std::filesystem::path& path, const std::string& sha256_hex);
 std::vector<detected_url> extract_urls(std::string_view text, std::string_view layer);
+bool is_http_request_line_candidate(std::string_view data) noexcept;
 std::vector<detected_url> analyze_http_payload(std::string_view payload, std::string_view fallback_host, bool is_tls, std::string_view layer);
 bool should_block_url(const detected_url& url);
 
@@ -131,9 +127,6 @@ namespace hooks {
 
 void start_watcher();
 void stop_watcher();
-bool is_luajit_hooked();
-bool is_samp_hooked();
-bool is_deferred_to_builtin();
 
 } // namespace hooks
 } // namespace dg_standalone

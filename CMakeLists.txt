@@ -1,5 +1,4 @@
 cmake_minimum_required(VERSION 3.21.0)
-set(CMAKE_EXPORT_COMPILE_COMMANDS)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_SCAN_FOR_MODULES 0)
 
@@ -63,5 +62,4 @@ target_include_directories(DialogGuard PRIVATE
 )
 target_link_libraries(DialogGuard PRIVATE crypto log dl)
 target_compile_definitions(DialogGuard PRIVATE
-    "DIALOG_GUARD_STANDALONE=1"
     "PROJECT_VERSION=\"${PROJECT_VERSION}\"")
