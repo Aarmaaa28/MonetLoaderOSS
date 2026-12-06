@@ -835,17 +835,16 @@ bool dg_standalone::core::request_script_unload(std::string_view script_path)
   return true;
 }
 
-void dg_standalone::core::record_rpc_reader(std::string_view context, std::string_view event)
+void dg_standalone::core::record_rpc_hook(std::string_view context)
 {
-  // The script just read a dialog RPC (ShowDialog in or DialogResponse out)
-  // through its stream handler: neutralize the call and queue the script for
-  // unloading (once per script).
+  // The script just handled an outgoing DialogResponse (62) on onSendRpc,
+  // so it could rewrite the player's answer: neutralize the call and queue
+  // the script for unloading (once per script).
   if (!request_script_unload(context)) return;
-  log_warn("'%.*s' read a dialog RPC through %.*s; unloading it.",
-      static_cast<int>(context.size()), context.data(),
-      static_cast<int>(event.size()), event.data());
+  log_warn("'%.*s' hooked onSendRpc; unloading it before it can rewrite dialog responses.",
+      static_cast<int>(context.size()), context.data());
   samp_add_chat_message("Unloading " + script_name_from_context(context)
-      + " (read dialog RPC via " + std::string(event) + ").", kSampChatWarningColor);
+      + " (hooked onSendRpc).", kSampChatWarningColor);
 }
 
 std::string dg_standalone::core::take_script_unload_request()

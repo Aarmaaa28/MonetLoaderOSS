@@ -540,30 +540,19 @@ int lua_dg_on_receive_rpc(lua_State* L)
   return 0;
 }
 
-// The two RPC events that can carry dialog data: ShowDialog (61) arrives on
-// onReceiveRpc, DialogResponse (62) leaves on onSendRpc. Packet events carry
-// no dialog data and are left alone.
-bool is_rpc_event(std::string_view name)
-{
-  return name == "onSendRpc" || name == "onReceiveRpc";
-}
-
-// Wraps a script's RPC handler. Upvalues: [1] original handler, [2] event
-// name, [3] the dialog RPC id to intercept. Any other RPC id passes straight
-// through to the script; a dialog id is flagged and swallowed so the script
-// never sees the data (unload is queued by record_rpc_reader).
+// Only the outgoing DialogResponse RPC (62) is guarded: a script hooked on
+// onSendRpc could rewrite the player's answer before it leaves. Incoming
+// ShowDialog (61) and packet events are left alone. Upvalue: [1] original
+// handler; every other RPC id passes straight through untouched.
 int lua_dg_rpc_handler_guard(lua_State* L)
 {
   const int nargs = g_lua.gettop(L);
   if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER
-      && g_lua.tointeger(L, 1) == g_lua.tointeger(L, lua_upvalueindex(3))
+      && g_lua.tointeger(L, 1) == RakNet::RPC_DialogResponse
       && !is_dialogguard_companion(L)
       && dg_standalone::core::is_enabled()
       && dg_standalone::core::get_mode() != dg_standalone::protection_mode::off) {
-    size_t len = 0;
-    const char* event = g_lua.tolstring(L, lua_upvalueindex(2), &len);
-    dg_standalone::core::record_rpc_reader(lua_context_label(L),
-        event ? std::string_view(event, len) : std::string_view("onReceiveRpc"));
+    dg_standalone::core::record_rpc_hook(lua_context_label(L));
     return 0;
   }
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -583,21 +572,12 @@ int lua_dg_add_event_handler(lua_State* L)
   if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING && g_lua.type(L, 2) == LUA_TFUNCTION) {
     size_t len = 0;
     const char* name = g_lua.tolstring(L, 1, &len);
-    const std::string_view event(name ? name : "", len);
-    // Exempt DialogGuard's own observer closure (see install_lua_state_guards).
-    // tocfunction only: g_in_lua_guard is also set while flushing chat, and
-    // scripts may register handlers from a chat callback.
-    const bool own_observer = g_lua.tocfunction
-        && g_lua.tocfunction(L, 2) == lua_dg_on_receive_rpc;
-    if (name && !own_observer && is_rpc_event(event)) {
-      // Register a guarded copy instead of the raw handler: other RPC ids
-      // still reach the script, dialog ids never do.
+    if (name && std::string_view(name, len) == "onSendRpc") {
+      // Register a guarded copy: other RPC ids still reach the script,
+      // DialogResponse (62) is flagged and swallowed so it can never be
+      // rewritten (unload is queued by record_rpc_hook).
       g_lua.pushvalue(L, 2);
-      g_lua.pushvalue(L, 1);
-      g_lua.pushinteger(L, event == "onReceiveRpc"
-          ? static_cast<lua_Integer>(RakNet::RPC_ScrShowDialog)
-          : static_cast<lua_Integer>(RakNet::RPC_DialogResponse));
-      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 3);
+      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 1);
       const int guarded = g_lua.gettop(L);
       g_lua.pushvalue(L, lua_upvalueindex(1));
       g_lua.pushvalue(L, 1);
@@ -630,17 +610,12 @@ int lua_dg_global_newindex(lua_State* L)
   if (g_lua.type(L, 2) == LUA_TSTRING && g_lua.type(L, 3) == LUA_TFUNCTION) {
     size_t len = 0;
     const char* key = g_lua.tolstring(L, 2, &len);
-    const std::string_view event(key ? key : "", len);
-    if (key && is_rpc_event(event)) {
-      // Global function style ("function onReceiveRpc(...)"): store a guarded
-      // copy so the loader's GOOD_EVENTS scan still wires it up, but dialog
-      // RPCs never reach the script.
+    if (key && std::string_view(key, len) == "onSendRpc") {
+      // Global function style ("function onSendRpc(...)"): store a guarded
+      // copy so the loader's GOOD_EVENTS scan still wires it up, but
+      // DialogResponse (62) never reaches the script.
       g_lua.pushvalue(L, 3);
-      g_lua.pushvalue(L, 2);
-      g_lua.pushinteger(L, event == "onReceiveRpc"
-          ? static_cast<lua_Integer>(RakNet::RPC_ScrShowDialog)
-          : static_cast<lua_Integer>(RakNet::RPC_DialogResponse));
-      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 3);
+      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 1);
       if (g_lua.type(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
         g_lua.pushvalue(L, lua_upvalueindex(1));
         g_lua.pushvalue(L, 1);
@@ -1232,7 +1207,7 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   install_scope.commit();
-  dg_standalone::core::log_info("Installed Lua guards for '%.*s' (state %p): dialog sends, dialog RPC reads and URL checks.",
+  dg_standalone::core::log_info("Installed Lua guards for '%.*s' (state %p): dialog sends, dialog response hooks and URL checks.",
       static_cast<int>(label.size()), label.data(), static_cast<void*>(L));
 }
 
