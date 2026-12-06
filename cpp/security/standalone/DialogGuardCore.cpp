@@ -837,15 +837,15 @@ bool dg_standalone::core::request_script_unload(std::string_view script_path)
 
 void dg_standalone::core::record_rpc_reader(std::string_view context, std::string_view event)
 {
-  // A script that attaches to onSendRpc/onReceiveRpc/onSendPacket/onReceivePacket
-  // can see and rewrite the whole network stream: neutralize its handler and
-  // queue the script for unloading (once per script).
+  // The script just read a dialog RPC (ShowDialog in or DialogResponse out)
+  // through its stream handler: neutralize the call and queue the script for
+  // unloading (once per script).
   if (!request_script_unload(context)) return;
-  log_warn("'%.*s' hooked %.*s; unloading it before it can read server traffic.",
+  log_warn("'%.*s' read a dialog RPC through %.*s; unloading it.",
       static_cast<int>(context.size()), context.data(),
       static_cast<int>(event.size()), event.data());
-  samp_add_chat_message("Unloading " + script_name_from_context(context) + " (hooked "
-      + std::string(event) + ").", kSampChatWarningColor);
+  samp_add_chat_message("Unloading " + script_name_from_context(context)
+      + " (read dialog RPC via " + std::string(event) + ").", kSampChatWarningColor);
 }
 
 std::string dg_standalone::core::take_script_unload_request()

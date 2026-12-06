@@ -540,26 +540,77 @@ int lua_dg_on_receive_rpc(lua_State* L)
   return 0;
 }
 
-// The four raw stream events MonetLoader dispatches (subset of its GOOD_EVENTS):
-// a script attached to any of them can read or rewrite every RPC/packet.
-bool is_stream_event(std::string_view name)
+// The two RPC events that can carry dialog data: ShowDialog (61) arrives on
+// onReceiveRpc, DialogResponse (62) leaves on onSendRpc. Packet events carry
+// no dialog data and are left alone.
+bool is_rpc_event(std::string_view name)
 {
-  return name == "onSendRpc" || name == "onReceiveRpc"
-      || name == "onSendPacket" || name == "onReceivePacket";
+  return name == "onSendRpc" || name == "onReceiveRpc";
+}
+
+// Wraps a script's RPC handler. Upvalues: [1] original handler, [2] event
+// name, [3] the dialog RPC id to intercept. Any other RPC id passes straight
+// through to the script; a dialog id is flagged and swallowed so the script
+// never sees the data (unload is queued by record_rpc_reader).
+int lua_dg_rpc_handler_guard(lua_State* L)
+{
+  const int nargs = g_lua.gettop(L);
+  if (nargs >= 1 && g_lua.type(L, 1) == LUA_TNUMBER
+      && g_lua.tointeger(L, 1) == g_lua.tointeger(L, lua_upvalueindex(3))
+      && !is_dialogguard_companion(L)
+      && dg_standalone::core::is_enabled()
+      && dg_standalone::core::get_mode() != dg_standalone::protection_mode::off) {
+    size_t len = 0;
+    const char* event = g_lua.tolstring(L, lua_upvalueindex(2), &len);
+    dg_standalone::core::record_rpc_reader(lua_context_label(L),
+        event ? std::string_view(event, len) : std::string_view("onReceiveRpc"));
+    return 0;
+  }
+  g_lua.pushvalue(L, lua_upvalueindex(1));
+  for (int i = 1; i <= nargs; ++i) g_lua.pushvalue(L, i);
+  if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+    if (g_lua.error) return g_lua.error(L);
+    g_lua.settop(L, nargs);
+    g_lua.pushnil(L);
+    return 1;
+  }
+  return g_lua.gettop(L) - nargs;
 }
 
 int lua_dg_add_event_handler(lua_State* L)
 {
   const int nargs = g_lua.gettop(L);
-  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING) {
+  if (nargs >= 2 && g_lua.type(L, 1) == LUA_TSTRING && g_lua.type(L, 2) == LUA_TFUNCTION) {
     size_t len = 0;
     const char* name = g_lua.tolstring(L, 1, &len);
+    const std::string_view event(name ? name : "", len);
     // Exempt DialogGuard's own observer closure (see install_lua_state_guards).
-    const bool own_observer = g_lua.type(L, 2) == LUA_TFUNCTION && g_lua.tocfunction
+    // tocfunction only: g_in_lua_guard is also set while flushing chat, and
+    // scripts may register handlers from a chat callback.
+    const bool own_observer = g_lua.tocfunction
         && g_lua.tocfunction(L, 2) == lua_dg_on_receive_rpc;
-    if (name && !own_observer && is_stream_event({name, len})) {
-      dg_standalone::core::record_rpc_reader(lua_context_label(L), std::string_view(name, len));
-      return 0;  // never register the reader
+    if (name && !own_observer && is_rpc_event(event)) {
+      // Register a guarded copy instead of the raw handler: other RPC ids
+      // still reach the script, dialog ids never do.
+      g_lua.pushvalue(L, 2);
+      g_lua.pushvalue(L, 1);
+      g_lua.pushinteger(L, event == "onReceiveRpc"
+          ? static_cast<lua_Integer>(RakNet::RPC_ScrShowDialog)
+          : static_cast<lua_Integer>(RakNet::RPC_DialogResponse));
+      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 3);
+      const int guarded = g_lua.gettop(L);
+      g_lua.pushvalue(L, lua_upvalueindex(1));
+      g_lua.pushvalue(L, 1);
+      g_lua.pushvalue(L, guarded);
+      for (int i = 3; i <= nargs; ++i) g_lua.pushvalue(L, i);
+      if (call_orig_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+        if (g_lua.error) return g_lua.error(L);
+        g_lua.settop(L, nargs);
+        g_lua.pushnil(L);
+        g_lua.pushstring(L, "DialogGuard blocked this event handler.");
+        return 2;
+      }
+      return g_lua.gettop(L) - nargs - 1;
     }
   }
   g_lua.pushvalue(L, lua_upvalueindex(1));
@@ -579,10 +630,28 @@ int lua_dg_global_newindex(lua_State* L)
   if (g_lua.type(L, 2) == LUA_TSTRING && g_lua.type(L, 3) == LUA_TFUNCTION) {
     size_t len = 0;
     const char* key = g_lua.tolstring(L, 2, &len);
-    if (key && is_stream_event({key, len})) {
-      // Global function style ("function onReceiveRpc(...)"): swallow the
-      // assignment so the loader's GOOD_EVENTS scan never wires it up.
-      dg_standalone::core::record_rpc_reader(lua_context_label(L), std::string_view(key, len));
+    const std::string_view event(key ? key : "", len);
+    if (key && is_rpc_event(event)) {
+      // Global function style ("function onReceiveRpc(...)"): store a guarded
+      // copy so the loader's GOOD_EVENTS scan still wires it up, but dialog
+      // RPCs never reach the script.
+      g_lua.pushvalue(L, 3);
+      g_lua.pushvalue(L, 2);
+      g_lua.pushinteger(L, event == "onReceiveRpc"
+          ? static_cast<lua_Integer>(RakNet::RPC_ScrShowDialog)
+          : static_cast<lua_Integer>(RakNet::RPC_DialogResponse));
+      g_lua.pushcclosure(L, lua_dg_rpc_handler_guard, 3);
+      if (g_lua.type(L, lua_upvalueindex(1)) == LUA_TFUNCTION) {
+        g_lua.pushvalue(L, lua_upvalueindex(1));
+        g_lua.pushvalue(L, 1);
+        g_lua.pushvalue(L, 2);
+        g_lua.pushvalue(L, 4);
+        call_orig_pcall(L, 3, 0, 0);
+        return 0;
+      }
+      g_lua.pushvalue(L, 2);
+      g_lua.pushvalue(L, 4);
+      g_lua.rawset(L, 1);
       return 0;
     }
   }
@@ -1144,8 +1213,9 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
     call_orig_pcall(L, 2, 0, 0);
   }
 
-  // Global-function style stream readers ("function onReceiveRpc(...)") are
-  // swallowed here so the loader's GOOD_EVENTS scan never wires them up.
+  // Global-function style RPC readers ("function onReceiveRpc(...)") are
+  // replaced with a guarded copy here, so the GOOD_EVENTS scan still wires
+  // them up but dialog RPCs never reach the script.
   if (g_lua.getmetatable(L, LUA_GLOBALSINDEX) != 0 && g_lua.type(L, -1) == LUA_TTABLE) {
     g_lua.getfield(L, -1, "__newindex");
     g_lua.pushcclosure(L, lua_dg_global_newindex, 1);
@@ -1162,7 +1232,7 @@ void install_lua_state_guards(lua_State* L, std::string_view label)
 
   g_lua.settop(L, saved_top);
   install_scope.commit();
-  dg_standalone::core::log_info("Installed Lua guards for '%.*s' (state %p): dialog sends, RPC stream and URL checks.",
+  dg_standalone::core::log_info("Installed Lua guards for '%.*s' (state %p): dialog sends, dialog RPC reads and URL checks.",
       static_cast<int>(label.size()), label.data(), static_cast<void*>(L));
 }
 
