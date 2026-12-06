@@ -301,32 +301,30 @@ std::string script_name_from_context(std::string_view context)
 
 void send_url_alert(std::string_view script_name, std::string_view url, bool blocked)
 {
-  const std::string lead = blocked ? "Blocked an HTTP or HTTPS request from " : "Found an HTTP or HTTPS URL in ";
   const std::uint32_t color = blocked ? kSampChatBlockedColor : kSampChatWarningColor;
-  std::string message = lead + std::string(script_name) + ": ";
-  if (message.size() + url.size() <= kSampChatBodyLimit) {
+  const std::string_view host = url_host(url);
+  const std::string_view full_url_prefix = blocked ? "Blocked URL: " : "URL found: ";
+  std::string message;
+
+  if (full_url_prefix.size() + url.size() <= kSampChatBodyLimit) {
+    message.assign(full_url_prefix);
     message.append(url);
-    dg_standalone::core::samp_add_chat_message(message, color);
-    return;
+  } else {
+    message = blocked ? "Blocked request to " : "Found a URL at ";
+    message.append(host.empty() ? std::string_view("an unknown host") : host);
+    if (!script_name.empty()) {
+      message.append(" (");
+      message.append(script_name);
+      message.push_back(')');
+    }
+    message.append(". Full URL is in the log.");
   }
 
   if (message.size() > kSampChatBodyLimit) message.resize(kSampChatBodyLimit);
   dg_standalone::core::samp_add_chat_message(message, color);
-  const std::string url_lead = "URL: ";
-  const std::size_t chunk_size = kSampChatBodyLimit - url_lead.size();
-  constexpr std::size_t max_url_chunks = 3;
-  const std::size_t visible_size = std::min(url.size(), chunk_size * max_url_chunks);
-  for (std::size_t offset = 0; offset < visible_size; offset += chunk_size) {
-    std::string part = url_lead;
-    part.append(url.substr(offset, std::min(chunk_size, visible_size - offset)));
-    dg_standalone::core::samp_add_chat_message(part, color);
-  }
-  if (visible_size < url.size()) {
-    dg_standalone::core::samp_add_chat_message("URL details were truncated.", color);
-  }
 }
 
-// ------ Config & Storage Discovery ------
+// Configuration and storage discovery.
 
 std::vector<std::string> default_sensitive_keywords()
 {
@@ -602,7 +600,7 @@ void write_log_line(int prio, const char* level, const char* fmt, std::va_list a
 
 } // namespace
 
-// ------ Core API Implementation ------
+// Public core API implementation.
 
 void dg_standalone::core::set_aml_paths(const std::string& data_path, const std::string& data_root_path, const std::string& config_path)
 {
@@ -1400,7 +1398,7 @@ void dg_standalone::core::record_detected_url(const detected_url& url, std::stri
 {
   if (url.url.empty() || is_url_exempt_from_detection(url.url)) return;
   const std::string source(context.empty() ? "unknown script" : context);
-  const std::string key = url.url + "|" + source + (blocked ? "|blocked" : "|detected");
+  const std::string key = url.url + (blocked ? "|blocked" : "|detected");
   bool is_new = false;
   {
     std::lock_guard<std::mutex> lock(g_state_mutex);

@@ -107,7 +107,6 @@ public:
     }
 };
 
-//-------------------------------------------------------------------------
 
 static inline uintptr_t A64GetPageSize()
 {
@@ -136,7 +135,6 @@ static inline uintptr_t A64GetPageSize()
                                               ALIGN_UP(TO_UINTPTR(p) + (n), PAGE_SIZE_DYN) - ALIGN_DOWN(TO_UINTPTR(p), PAGE_SIZE_DYN), \
                                               PROT_READ | PROT_EXEC)
 
-//-------------------------------------------------------------------------
 
 static bool FixBranchImm(instruction inpp, instruction outpp, context *ctxp)
 {
@@ -201,7 +199,6 @@ static bool FixBranchImm(instruction inpp, instruction outpp, context *ctxp)
     return false;
 }
 
-//-------------------------------------------------------------------------
 
 static bool FixCondCompTestBranch(instruction inpp, instruction outpp, context *ctxp)
 {
@@ -265,7 +262,6 @@ static bool FixCondCompTestBranch(instruction inpp, instruction outpp, context *
     return ctxp->process_fix_map(current_idx), true;
 }
 
-//-------------------------------------------------------------------------
 
 static bool FixLoadLit(instruction inpp, instruction outpp, context *ctxp)
 {
@@ -344,7 +340,6 @@ static bool FixLoadLit(instruction inpp, instruction outpp, context *ctxp)
     return ctxp->process_fix_map(current_idx), true;
 }
 
-//-------------------------------------------------------------------------
 
 static bool FixPCRelAddr(instruction inpp, instruction outpp, context *ctxp)
 {
@@ -437,7 +432,6 @@ static bool FixPCRelAddr(instruction inpp, instruction outpp, context *ctxp)
     return true;
 }
 
-//-------------------------------------------------------------------------
 
 static void FixInsns(uint32_t *__restrict inp, int32_t count, uint32_t *__restrict outp)
 {
@@ -487,7 +481,6 @@ static void FixInsns(uint32_t *__restrict inp, int32_t count, uint32_t *__restri
     FLUSH_CACHE(outp_base, total); // necessary
 }
 
-//-------------------------------------------------------------------------
 
 struct BackupData {
     std::int32_t trampoline_id;
@@ -502,7 +495,6 @@ alignas(16384) static uint32_t g_insns_pool[A64_MAX_BACKUPS][A64_MAX_INSTRUCTION
 static std::mutex g_backups_mutex;
 static std::unordered_map<void*, BackupData> g_backups;
 
-//-------------------------------------------------------------------------
 
 class A64HookInit
 {
@@ -517,7 +509,6 @@ public:
 };
 static A64HookInit g_init;
 
-//-------------------------------------------------------------------------
 
 static uint32_t *AllocateTrampoline(int32_t& trampoline_id)
 {
@@ -565,7 +556,6 @@ static void DeallocateTrampoline(int32_t trampoline_id)
   g_insns_pool_state[trampoline_id] = false;
 }
 
-//-------------------------------------------------------------------------
 
 A64HookError A64HookFunctionV(void* const symbol, void* const replace,
     void* const rwx, const uintptr_t rwx_size, const int32_t trampoline_id)
@@ -657,7 +647,6 @@ A64HookError A64HookFunctionV(void* const symbol, void* const replace,
     return result;
 }
 
-//-------------------------------------------------------------------------
 
 A64HookError A64HookFunction(void *const symbol, void *const replace, void **result)
 {
